@@ -54,15 +54,22 @@ object StorageHelper {
     fun publishToDownloads(
         context: Context,
         sourceFile: File,
-        isAudioOnly: Boolean
+        isAudioOnly: Boolean,
+        desiredTitle: String? = null
     ): PublishedMediaFile {
-        val mimeType = guessMimeType(sourceFile.name, isAudioOnly)
+        val ext = sourceFile.extension.ifBlank { if (isAudioOnly) "mp3" else "mp4" }
+        val targetFileName = if (!desiredTitle.isNullOrBlank()) {
+            "${UrlParser.sanitizeFilename(desiredTitle, maxLength = 72)}.$ext"
+        } else {
+            sourceFile.name
+        }
+        val mimeType = guessMimeType(targetFileName, isAudioOnly)
         val fileSize = sourceFile.length()
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
+                put(MediaStore.Downloads.DISPLAY_NAME, targetFileName)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType)
                 put(
                     MediaStore.Downloads.RELATIVE_PATH,
@@ -73,7 +80,7 @@ object StorageHelper {
 
             val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = resolver.insert(collection, values)
-                ?: return fallbackKeepInAppDir(context, sourceFile, mimeType, fileSize)
+                ?: return fallbackKeepInAppDir(context, sourceFile, targetFileName, mimeType, fileSize)
 
             try {
                 resolver.openOutputStream(uri)?.use { out ->
@@ -87,7 +94,7 @@ object StorageHelper {
                 resolver.update(uri, finalizeValues, null, null)
                 val publicPath = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "$PUBLIC_SUBFOLDER/${sourceFile.name}"
+                    "$PUBLIC_SUBFOLDER/$targetFileName"
                 ).absolutePath
                 sourceFile.delete()
                 PublishedMediaFile(
@@ -98,7 +105,7 @@ object StorageHelper {
                 )
             } catch (_: Exception) {
                 resolver.delete(uri, null, null)
-                fallbackKeepInAppDir(context, sourceFile, mimeType, fileSize)
+                fallbackKeepInAppDir(context, sourceFile, targetFileName, mimeType, fileSize)
             }
         } else {
             val publicDir = File(
@@ -107,7 +114,7 @@ object StorageHelper {
             )
             if (!publicDir.exists()) publicDir.mkdirs()
 
-            val target = resolveUniqueFile(publicDir, sourceFile.name)
+            val target = resolveUniqueFile(publicDir, targetFileName)
             val moved = try {
                 if (sourceFile.renameTo(target)) {
                     true
@@ -139,7 +146,7 @@ object StorageHelper {
                     fileSizeBytes = target.length()
                 )
             } else {
-                fallbackKeepInAppDir(context, sourceFile, mimeType, fileSize)
+                fallbackKeepInAppDir(context, sourceFile, targetFileName, mimeType, fileSize)
             }
         }
     }
@@ -147,12 +154,13 @@ object StorageHelper {
     private fun fallbackKeepInAppDir(
         context: Context,
         sourceFile: File,
+        targetFileName: String,
         mimeType: String,
         fileSize: Long
     ): PublishedMediaFile {
         val savedDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, PUBLIC_SUBFOLDER)
         if (!savedDir.exists()) savedDir.mkdirs()
-        val target = resolveUniqueFile(savedDir, sourceFile.name)
+        val target = resolveUniqueFile(savedDir, targetFileName)
         if (sourceFile.absolutePath != target.absolutePath) {
             sourceFile.copyTo(target, overwrite = true)
             sourceFile.delete()

@@ -29,38 +29,51 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: Verify Android NDK is available for libc++_shared.so
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          ls -la "$ANDROID_HOME/ndk" || true
+
       - name: Run unit tests and build ABI-split APKs
         run: ./gradlew testDebugUnitTest assembleDebug -PenableAbiSplits=true --no-daemon
 
-      - name: Prepare named APK files
+      - name: Prepare named APK files and verify libc++_shared.so
         run: |
           mkdir -p release-apks
-          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk release-apks/VideoSaver-v1.0.0-arm64-v8a.apk
-          cp app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk release-apks/VideoSaver-v1.0.0-armeabi-v7a.apk
+          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk release-apks/VideoSaver-v1.1.0-arm64-v8a.apk
+          cp app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk release-apks/VideoSaver-v1.1.0-armeabi-v7a.apk
           ls -lh release-apks/
+          echo "=== Verifying libc++_shared.so in arm64-v8a APK ==="
+          unzip -l release-apks/VideoSaver-v1.1.0-arm64-v8a.apk | grep "lib/arm64-v8a/libc++_shared.so"
+          echo "=== Verifying libc++_shared.so in armeabi-v7a APK ==="
+          unzip -l release-apks/VideoSaver-v1.1.0-armeabi-v7a.apk | grep "lib/armeabi-v7a/libc++_shared.so"
 
       - name: Upload APK build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VideoSaver-APKs
+          name: VideoSaver-APKs-v1.1.0
           path: release-apks/*.apk
 
-      - name: Publish GitHub Release v1.0.0
+      - name: Publish GitHub Release v1.1.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "محمّل الفيديوهات الشامل v1.0.0"
+          tag_name: v1.1.0
+          name: "محمّل الفيديوهات الشامل v1.1.0 (إصلاح التحميل و FFmpeg)"
           body: |
-            ## تطبيق محمّل الفيديوهات الشامل (VideoSaver v1.0.0)
+            ## تحديث مهم — VideoSaver v1.1.0
 
-            تطبيق أندرويد لتحميل الفيديوهات والملفات الصوتية من يوتيوب وتيك توك وإنستغرام وفيسبوك وإكس وأكثر من 1000 موقع باستخدام `yt-dlp` و`FFmpeg` المدمجين.
+            ### ما تم إصلاحه في هذا الإصدار:
+            - **إصلاح مشكلة FFmpeg (`libc++_shared.so`)**: تضمين مكتبة `libc++_shared.so` المفقودة من حزمة `ffmpeg:0.18.1` مما كان يسبب فشل دمج الفيديو والصوت وتحويل MP3.
+            - **تحديث تلقائي لمحرك `yt-dlp`**: يقوم التطبيق تلقائياً عند التشغيل الأول بتحديث `yt-dlp` من الإصدار القديم المدمج إلى أحدث إصدار لدعم يوتيوب وتيك توك وإنستغرام وفيسبوك.
+            - **سلسلة بدائل ذكية (Fallback Chain)**: دعم `--remote-components ejs:github` وعملاء يوتيوب البديلين، مع خيار تحميل مباشر MP4 لا يحتاج دمجاً كخطة بديلة.
+            - **حفظ آمن للأسماء العربية**: استخدام معرفات آمنة أثناء التحميل المؤقت ثم حفظ الملف بالاسم العربي الصحيح في `Downloads/VideoSaver`.
+            - **عرض واضح لأي خطأ**: إظهار سبب الفشل الفعلي مع زر نسخ وإعادة المحاولة مباشرة في تبويب «التحميلات».
 
             ### أي ملف APK أختار؟
-            - **`VideoSaver-v1.0.0-arm64-v8a.apk` (موصى به):** لمعظم هواتف أندرويد الحديثة.
-            - **`VideoSaver-v1.0.0-armeabi-v7a.apk`:** للهواتف الأقدم (32-bit).
-
-            ### مكان حفظ الفيديوهات على الهاتف
-            تُحفظ الفيديوهات والملفات الصوتية تلقائياً داخل المجلد العام: `Downloads/VideoSaver`.
+            - **`VideoSaver-v1.1.0-arm64-v8a.apk` (موصى به):** لمعظم هواتف أندرويد الحديثة.
+            - **`VideoSaver-v1.1.0-armeabi-v7a.apk`:** للهواتف الأقدم (32-bit).
           files: |
-            release-apks/VideoSaver-v1.0.0-arm64-v8a.apk
-            release-apks/VideoSaver-v1.0.0-armeabi-v7a.apk
+            release-apks/VideoSaver-v1.1.0-arm64-v8a.apk
+            release-apks/VideoSaver-v1.1.0-armeabi-v7a.apk

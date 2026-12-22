@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
 data class HomeUiState(
     val urlInput: String = "",
     val isBatchMode: Boolean = false,
-    val selectedQuality: QualityPreset = QualityPreset.FHD_1080,
+    val selectedQuality: QualityPreset = QualityPreset.HD_720,
     val selectedFormatId: String? = null,
     val preview: VideoPreview? = null,
     val isAnalyzing: Boolean = false,
@@ -66,13 +66,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
-    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents = _toastEvents.asSharedFlow()
 
     init {
         viewModelScope.launch {
             val initialSettings = settingsRepo.settingsFlow.first()
             _uiState.update { it.copy(selectedQuality = initialSettings.defaultQuality) }
+        }
+        viewModelScope.launch {
+            coordinator.events.collect { msg ->
+                _toastEvents.tryEmit(msg)
+            }
         }
         initializeEngine()
     }
@@ -84,12 +89,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess = { version ->
                     settingsRepo.setYtDlpVersion(version)
                     _uiState.update { it.copy(engineReady = true, engineError = null) }
+
+                    // Bundled yt-dlp in library:0.18.1 is 2025.11.12; auto-update on first launch
+                    if (engine.isBundledVersionOutdated(version)) {
+                        autoUpdateYtDlpSilently()
+                    }
                 },
                 onFailure = { error ->
                     _uiState.update {
                         it.copy(
                             engineReady = false,
                             engineError = "تعذر تهيئة محرك yt-dlp: ${error.localizedMessage ?: "خطأ غير معروف"}"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun autoUpdateYtDlpSilently() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isUpdatingEngine = true,
+                    engineUpdateMessage = "جاري تحديث محرك yt-dlp تلقائياً لأحدث إصدار..."
+                )
+            }
+            engine.updateEngine(useNightly = false).fold(
+                onSuccess = { (version, message) ->
+                    settingsRepo.setYtDlpVersion(version)
+                    _uiState.update {
+                        it.copy(isUpdatingEngine = false, engineUpdateMessage = message)
+                    }
+                    _toastEvents.tryEmit("تم تحديث محرك التحميل إلى $version")
+                },
+                onFailure = {
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingEngine = false,
+                            engineUpdateMessage = "لم يكتمل التحديث التلقائي — يمكنك التحديث يدوياً من الإعدادات"
                         )
                     }
                 }

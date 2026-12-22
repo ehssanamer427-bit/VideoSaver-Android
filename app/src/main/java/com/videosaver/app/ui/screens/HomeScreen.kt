@@ -89,6 +89,7 @@ fun HomeScreen(
     analyzeError: String?,
     engineReady: Boolean,
     engineError: String?,
+    isUpdatingEngine: Boolean,
     activeDownloadCount: Int,
     onUrlChange: (String) -> Unit,
     onBatchModeChange: (Boolean) -> Unit,
@@ -123,11 +124,12 @@ fun HomeScreen(
             )
         }
 
-        // Engine initialization banner
-        if (!engineReady || engineError != null) {
+        // Engine initialization or auto-update banner
+        if (!engineReady || engineError != null || isUpdatingEngine) {
             item {
                 EngineStatusBanner(
                     engineError = engineError,
+                    isUpdatingEngine = isUpdatingEngine,
                     onRetry = onRetryEngineInit
                 )
             }
@@ -507,6 +509,7 @@ private fun HeroBannerCard(
 @Composable
 private fun EngineStatusBanner(
     engineError: String?,
+    isUpdatingEngine: Boolean,
     onRetry: () -> Unit
 ) {
     Surface(
@@ -545,7 +548,11 @@ private fun EngineStatusBanner(
                     strokeWidth = 2.dp
                 )
                 Text(
-                    text = "جاري تجهيز محرك yt-dlp و FFmpeg لأول مرة...",
+                    text = if (isUpdatingEngine) {
+                        "جاري تحديث محرك yt-dlp إلى آخر إصدار لضمان عمل يوتيوب ومواقع التواصل..."
+                    } else {
+                        "جاري تجهيز محرك yt-dlp و FFmpeg لأول مرة..."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )

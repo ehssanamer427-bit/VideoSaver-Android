@@ -1,6 +1,7 @@
 package com.videosaver.app.engine
 
 import android.app.Application
+import com.videosaver.app.data.model.PlatformType
 import com.videosaver.app.data.model.PlaylistEntry
 import com.videosaver.app.data.model.QualityPreset
 import com.videosaver.app.data.model.VideoFormatOption
@@ -32,9 +33,37 @@ class YtDlpEngine(private val application: Application) {
             runCatching {
                 YoutubeDL.getInstance().init(application)
                 FFmpeg.getInstance().init(application)
+                ensureLibCppSharedInFfmpegLibDir()
                 isInitialized = true
                 getVersion()
             }
+        }
+    }
+
+    /**
+     * Workaround for youtubedl-android ffmpeg:0.18.1 (Issue #369):
+     * librubberband.so inside FFmpeg 7.1.1 declares NEEDED libc++_shared.so,
+     * which was omitted from the upstream AAR. We bundle libc++_shared.so via Gradle
+     * into nativeLibraryDir and also mirror it into FFmpeg's LD_LIBRARY_PATH directory.
+     */
+    private fun ensureLibCppSharedInFfmpegLibDir() {
+        try {
+            val nativeDir = application.applicationInfo.nativeLibraryDir ?: return
+            val src = File(nativeDir, "libc++_shared.so")
+            if (!src.isFile) return
+
+            val ffmpegUsrLib = File(
+                application.noBackupFilesDir,
+                "youtubedl-android/packages/ffmpeg/usr/lib"
+            )
+            if (!ffmpegUsrLib.exists()) ffmpegUsrLib.mkdirs()
+
+            val dst = File(ffmpegUsrLib, "libc++_shared.so")
+            if (!dst.exists() || dst.length() != src.length()) {
+                src.copyTo(dst, overwrite = true)
+            }
+        } catch (_: Exception) {
+            // Best-effort mirror; nativeLibraryDir is already searched by Android linker
         }
     }
 
@@ -46,18 +75,33 @@ class YtDlpEngine(private val application: Application) {
         }
     }
 
+    fun isBundledVersionOutdated(version: String): Boolean {
+        val trimmed = version.trim()
+        return trimmed.startsWith("2025.") ||
+            trimmed.startsWith("2024.") ||
+            trimmed.startsWith("2023.")
+    }
+
     suspend fun updateEngine(useNightly: Boolean): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 if (!isInitialized) {
                     initialize().getOrThrow()
                 }
-                val channel = if (useNightly) {
+                val primaryChannel = if (useNightly) {
                     YoutubeDL.UpdateChannel.NIGHTLY
                 } else {
                     YoutubeDL.UpdateChannel.STABLE
                 }
-                val status = YoutubeDL.getInstance().updateYoutubeDL(application, channel)
+                val status = try {
+                    YoutubeDL.getInstance().updateYoutubeDL(application, primaryChannel)
+                } catch (firstErr: Exception) {
+                    if (!useNightly) {
+                        YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
+                    } else {
+                        throw firstErr
+                    }
+                }
                 val version = getVersion()
                 val msg = when (status) {
                     YoutubeDL.UpdateStatus.DONE -> "تم تحديث محرك yt-dlp بنجاح إلى الإصدار $version"
@@ -73,19 +117,21 @@ class YtDlpEngine(private val application: Application) {
             if (!isInitialized) {
                 initialize().getOrThrow()
             }
-            val request = YoutubeDLRequest(url).apply {
-                addOption("--dump-single-json")
-                addOption("--flat-playlist")
-                addOption("--no-warnings")
-                addOption("--skip-download")
-                addOption("--socket-timeout", "20")
-                addOption("--playlist-end", "60")
+            val platform = UrlParser.detectPlatform(url)
+            val isYoutube = platform == PlatformType.YOUTUBE
+
+            val response = try {
+                executeInspectRequest(url, isYoutube, useFallbackClients = false)
+            } catch (primaryErr: Exception) {
+                if (isYoutube) {
+                    executeInspectRequest(url, isYoutube = true, useFallbackClients = true)
+                } else {
+                    throw primaryErr
+                }
             }
 
-            val response = YoutubeDL.getInstance().execute(request)
             val jsonText = extractJsonPayload(response.out)
             val root = JSONObject(jsonText)
-            val platform = UrlParser.detectPlatform(url)
             val type = root.optString("_type")
             val entriesArray = root.optJSONArray("entries")
 
@@ -137,6 +183,33 @@ class YtDlpEngine(private val application: Application) {
         }
     }
 
+    private fun executeInspectRequest(
+        url: String,
+        isYoutube: Boolean,
+        useFallbackClients: Boolean
+    ) = YoutubeDL.getInstance().execute(
+        YoutubeDLRequest(url).apply {
+            addOption("--dump-single-json")
+            addOption("--flat-playlist")
+            addOption("--no-warnings")
+            addOption("--skip-download")
+            addOption("--geo-bypass")
+            addOption("--socket-timeout", "25")
+            addOption("--playlist-end", "60")
+            if (isYoutube) {
+                addOption("--remote-components", "ejs:github")
+                if (useFallbackClients) {
+                    addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari,mweb")
+                }
+            }
+        }
+    )
+
+    private data class DownloadStrategy(
+        val name: String,
+        val applyOptions: YoutubeDLRequest.() -> Unit
+    )
+
     suspend fun downloadMedia(
         url: String,
         processId: String,
@@ -144,6 +217,7 @@ class YtDlpEngine(private val application: Application) {
         qualityPreset: QualityPreset,
         customFormatId: String?,
         embedThumbnail: Boolean,
+        isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -152,52 +226,159 @@ class YtDlpEngine(private val application: Application) {
             }
             if (!workDir.exists()) workDir.mkdirs()
 
-            val request = YoutubeDLRequest(url).apply {
-                addOption("--no-mtime")
-                addOption("--no-playlist")
-                addOption("--no-warnings")
-                addOption("--newline")
-                addOption("--retries", "5")
-                addOption("--fragment-retries", "5")
-                addOption("--socket-timeout", "30")
-                addOption("--restrict-filenames")
-                addOption("-o", "${workDir.absolutePath}/%(title).70B_%(id)s.%(ext)s")
+            val platform = UrlParser.detectPlatform(url)
+            val isYoutube = platform == PlatformType.YOUTUBE
+            val strategies = buildDownloadStrategies(
+                isYoutube = isYoutube,
+                qualityPreset = qualityPreset,
+                customFormatId = customFormatId,
+                embedThumbnail = embedThumbnail
+            )
 
-                if (qualityPreset.isAudioOnly) {
-                    addOption("-f", "bestaudio/best")
-                    addOption("-x")
-                    addOption("--audio-format", "mp3")
-                    addOption("--audio-quality", "0")
-                    addOption("--add-metadata")
-                    if (embedThumbnail) {
-                        addOption("--embed-thumbnail")
+            var lastError: Throwable? = null
+            for ((index, strategy) in strategies.withIndex()) {
+                if (isCancelled()) {
+                    throw YoutubeDL.CanceledException()
+                }
+
+                // Clean partial files before a fallback attempt
+                if (index > 0) {
+                    workDir.listFiles()?.forEach { it.delete() }
+                    onProgress(0f, -1L, "جاري المحاولة بطريقة بديلة (${strategy.name})...")
+                }
+
+                val attemptProcessId = if (index == 0) processId else "${processId}_r$index"
+                val request = YoutubeDLRequest(url).apply {
+                    addOption("--no-mtime")
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("--newline")
+                    addOption("--geo-bypass")
+                    addOption("--retries", "4")
+                    addOption("--fragment-retries", "4")
+                    addOption("--socket-timeout", "30")
+                    // Use pure ASCII ID filename in workDir to avoid Arabic/emoji path bugs in Python/FFmpeg
+                    addOption("-o", "${workDir.absolutePath}/%(id)s.%(ext)s")
+                    strategy.applyOptions(this)
+                }
+
+                try {
+                    YoutubeDL.getInstance().execute(request, attemptProcessId) { progress, etaInSeconds, line ->
+                        onProgress(progress, etaInSeconds, line.orEmpty())
                     }
-                } else {
-                    val formatSpec = if (!customFormatId.isNullOrBlank()) {
-                        "$customFormatId+bestaudio[ext=m4a]/$customFormatId+bestaudio/$customFormatId/best"
-                    } else {
-                        qualityPreset.formatSelector
+                    val file = findDownloadedFile(workDir, qualityPreset.isAudioOnly)
+                    if (file != null) {
+                        return@runCatching file
                     }
-                    addOption("-f", formatSpec)
-                    addOption("--merge-output-format", "mp4")
+                    lastError = IllegalStateException("انتهى التنزيل لكن لم يتم العثور على الملف الناتج")
+                } catch (e: YoutubeDL.CanceledException) {
+                    throw e
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (isCancelled()) throw YoutubeDL.CanceledException()
+                    lastError = e
                 }
             }
 
-            YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                onProgress(progress, etaInSeconds, line.orEmpty())
-            }
+            throw lastError ?: IllegalStateException("فشل التحميل بجميع الطرق المتاحة")
+        }
+    }
 
-            findDownloadedFile(workDir, qualityPreset.isAudioOnly)
-                ?: error("لم يتم العثور على الملف المحمّل بعد انتهاء التنزيل")
+    private fun buildDownloadStrategies(
+        isYoutube: Boolean,
+        qualityPreset: QualityPreset,
+        customFormatId: String?,
+        embedThumbnail: Boolean
+    ): List<DownloadStrategy> {
+        if (qualityPreset.isAudioOnly) {
+            return buildList {
+                add(
+                    DownloadStrategy("MP3") {
+                        addOption("-f", "bestaudio/best")
+                        addOption("-x")
+                        addOption("--audio-format", "mp3")
+                        addOption("--audio-quality", "0")
+                        addOption("--add-metadata")
+                        if (embedThumbnail) addOption("--embed-thumbnail")
+                        if (isYoutube) addOption("--remote-components", "ejs:github")
+                    }
+                )
+                if (embedThumbnail) {
+                    add(
+                        DownloadStrategy("MP3 بدون غلاف") {
+                            addOption("-f", "bestaudio/best")
+                            addOption("-x")
+                            addOption("--audio-format", "mp3")
+                            addOption("--audio-quality", "0")
+                            if (isYoutube) {
+                                addOption("--remote-components", "ejs:github")
+                                addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari,mweb")
+                            }
+                        }
+                    )
+                }
+                add(
+                    DownloadStrategy("صوت مباشر M4A") {
+                        addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                        if (isYoutube) {
+                            addOption("--remote-components", "ejs:github")
+                            addOption("--extractor-args", "youtube:player_client=android_vr,tv,android,mweb")
+                        }
+                    }
+                )
+            }
+        }
+
+        val primaryFormat = if (!customFormatId.isNullOrBlank()) {
+            "$customFormatId+bestaudio[ext=m4a]/$customFormatId+bestaudio/$customFormatId/best"
+        } else {
+            qualityPreset.formatSelector
+        }
+
+        return buildList {
+            add(
+                DownloadStrategy("الجودة المختارة") {
+                    addOption("-f", primaryFormat)
+                    addOption("--merge-output-format", "mp4")
+                    if (isYoutube) addOption("--remote-components", "ejs:github")
+                }
+            )
+            if (isYoutube) {
+                add(
+                    DownloadStrategy("عميل يوتيوب بديل") {
+                        addOption("-f", qualityPreset.genericMergeFallbackSelector())
+                        addOption("--merge-output-format", "mp4")
+                        addOption("--remote-components", "ejs:github")
+                        addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari,mweb")
+                    }
+                )
+            }
+            // Zero-FFmpeg direct progressive MP4 fallback (always works even if FFmpeg merge fails)
+            add(
+                DownloadStrategy("تحميل مباشر MP4") {
+                    addOption("-f", qualityPreset.progressiveFallbackSelector())
+                    if (isYoutube) {
+                        addOption("--remote-components", "ejs:github")
+                        addOption("--extractor-args", "youtube:player_client=android_vr,android,web_safari,mweb")
+                    }
+                }
+            )
         }
     }
 
     fun cancelProcess(processId: String): Boolean {
-        return try {
-            YoutubeDL.getInstance().destroyProcessById(processId)
-        } catch (_: Exception) {
-            false
+        var killed = false
+        for (suffix in listOf("", "_r1", "_r2", "_r3")) {
+            try {
+                if (YoutubeDL.getInstance().destroyProcessById("$processId$suffix")) {
+                    killed = true
+                }
+            } catch (_: Exception) {
+                // Ignore if that attempt ID was not running
+            }
         }
+        return killed
     }
 
     private fun extractJsonPayload(rawOutput: String): String {
@@ -313,6 +494,7 @@ class YtDlpEngine(private val application: Application) {
         if (candidates.isEmpty()) return null
         if (isAudioOnly) {
             candidates.firstOrNull { it.extension.equals("mp3", ignoreCase = true) }?.let { return it }
+            candidates.firstOrNull { it.extension.equals("m4a", ignoreCase = true) }?.let { return it }
         }
         return candidates.maxByOrNull { it.length() }
     }

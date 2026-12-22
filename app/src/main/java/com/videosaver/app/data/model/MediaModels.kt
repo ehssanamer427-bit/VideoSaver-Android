@@ -4,37 +4,43 @@ enum class QualityPreset(
     val labelAr: String,
     val shortBadge: String,
     val formatSelector: String,
+    val maxHeight: Int? = null,
     val isAudioOnly: Boolean = false
 ) {
     BEST(
         labelAr = "أفضل جودة",
         shortBadge = "الأفضل",
-        formatSelector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        formatSelector = "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
     ),
     UHD_4K(
         labelAr = "4K فائقة الدقة",
         shortBadge = "4K",
-        formatSelector = "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]/best"
+        formatSelector = "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+        maxHeight = 2160
     ),
     FHD_1080(
         labelAr = "1080p عالية جداً",
         shortBadge = "1080p",
-        formatSelector = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+        formatSelector = "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        maxHeight = 1080
     ),
     HD_720(
         labelAr = "720p عالية HD",
         shortBadge = "720p",
-        formatSelector = "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+        formatSelector = "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        maxHeight = 720
     ),
     SD_480(
         labelAr = "480p متوسطة",
         shortBadge = "480p",
-        formatSelector = "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best"
+        formatSelector = "bestvideo[height<=480][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+        maxHeight = 480
     ),
     SD_360(
         labelAr = "360p خفيفة",
         shortBadge = "360p",
-        formatSelector = "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=360]+bestaudio/best[height<=360]/best"
+        formatSelector = "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=360]+bestaudio/best[height<=360]/best",
+        maxHeight = 360
     ),
     AUDIO_MP3(
         labelAr = "صوت فقط MP3",
@@ -43,9 +49,27 @@ enum class QualityPreset(
         isAudioOnly = true
     );
 
+    fun progressiveFallbackSelector(): String {
+        val h = maxHeight
+        return if (h != null) {
+            "best[height<=$h][ext=mp4]/best[ext=mp4]/best[height<=$h]/18/best"
+        } else {
+            "best[ext=mp4]/18/best"
+        }
+    }
+
+    fun genericMergeFallbackSelector(): String {
+        val h = maxHeight
+        return if (h != null) {
+            "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"
+        } else {
+            "bestvideo+bestaudio/best"
+        }
+    }
+
     companion object {
         fun fromNameOrDefault(name: String?): QualityPreset {
-            return entries.firstOrNull { it.name == name } ?: FHD_1080
+            return entries.firstOrNull { it.name == name } ?: HD_720
         }
     }
 }

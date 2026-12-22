@@ -11,11 +11,15 @@ import com.videosaver.app.data.model.VideoPreview
 import com.videosaver.app.service.DownloadForegroundService
 import com.videosaver.app.util.StorageHelper
 import com.videosaver.app.util.UrlParser
+import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -34,6 +38,9 @@ class DownloadCoordinator(
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<Long>()
     private val activeCounter = AtomicInteger(0)
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val events: SharedFlow<String> = _events.asSharedFlow()
 
     @Volatile
     private var concurrencyLimit = 2
@@ -194,6 +201,7 @@ class DownloadCoordinator(
                 val workDir = StorageHelper.createWorkDir(context, entity.processId)
                 try {
                     var currentTitle = entity.title
+                    var hasRealTitle = !needsMetadataFetch
                     DownloadForegroundService.startOrUpdate(
                         context = context,
                         title = currentTitle,
@@ -212,6 +220,7 @@ class DownloadCoordinator(
                         val info = engine.inspectUrl(entity.url).getOrNull()
                         if (info != null && !info.isPlaylist) {
                             currentTitle = info.title
+                            hasRealTitle = true
                             dao.updateMetadata(
                                 id = entity.id,
                                 title = info.title,
@@ -242,25 +251,27 @@ class DownloadCoordinator(
                         workDir = workDir,
                         qualityPreset = preset,
                         customFormatId = entity.customFormatId,
-                        embedThumbnail = settings.embedThumbnail
+                        embedThumbnail = settings.embedThumbnail,
+                        isCancelled = { cancelledIds.contains(entity.id) }
                     ) { progress, etaSeconds, line ->
                         if (cancelledIds.contains(entity.id)) return@downloadMedia
                         val now = System.currentTimeMillis()
                         val isMerging = line.contains("[Merger]", ignoreCase = true) ||
                             line.contains("[ExtractAudio]", ignoreCase = true) ||
                             line.contains("ffmpeg", ignoreCase = true)
+                        val isFallbackNote = line.startsWith("جاري المحاولة")
 
-                        if (isMerging || now - lastEmitTime >= 300L || progress >= 99.5f) {
+                        if (isMerging || isFallbackNote || now - lastEmitTime >= 300L || progress >= 99.5f) {
                             lastEmitTime = now
                             val nextStatus = if (isMerging) {
                                 DownloadStatus.MERGING
                             } else {
                                 DownloadStatus.DOWNLOADING
                             }
-                            val detail = if (isMerging) {
-                                if (preset.isAudioOnly) "جاري التحويل إلى MP3..." else "جاري دمج الفيديو والصوت..."
-                            } else {
-                                "جاري التحميل..."
+                            val detail = when {
+                                isFallbackNote -> line
+                                isMerging -> if (preset.isAudioOnly) "جاري التحويل إلى MP3..." else "جاري دمج الفيديو والصوت..."
+                                else -> "جاري التحميل..."
                             }
                             val safeProgress = if (progress in 0f..100f) progress else 0f
 
@@ -289,7 +300,8 @@ class DownloadCoordinator(
                             val published = StorageHelper.publishToDownloads(
                                 context = context,
                                 sourceFile = downloadedFile,
-                                isAudioOnly = entity.isAudioOnly
+                                isAudioOnly = entity.isAudioOnly,
+                                desiredTitle = if (hasRealTitle) currentTitle else null
                             )
                             dao.markCompleted(
                                 id = entity.id,
@@ -298,15 +310,26 @@ class DownloadCoordinator(
                                 mimeType = published.mimeType,
                                 fileSizeBytes = published.fileSizeBytes
                             )
+                            _events.tryEmit("تم حفظ الملف بنجاح في Downloads/VideoSaver")
                         },
                         onFailure = { error ->
-                            if (cancelledIds.contains(entity.id)) return@fold
+                            if (cancelledIds.contains(entity.id) || error is YoutubeDL.CanceledException) {
+                                dao.markEnded(
+                                    id = entity.id,
+                                    status = DownloadStatus.CANCELLED.name,
+                                    errorMessage = null,
+                                    statusDetail = "تم الإلغاء"
+                                )
+                                return@fold
+                            }
+                            val readable = formatErrorMessage(error.message)
                             dao.markEnded(
                                 id = entity.id,
                                 status = DownloadStatus.FAILED.name,
-                                errorMessage = simplifyError(error.message),
+                                errorMessage = readable,
                                 statusDetail = "فشل التحميل"
                             )
+                            _events.tryEmit("فشل التحميل — راجع سبب الخطأ في قائمة التحميلات")
                         }
                     )
                 } catch (_: CancellationException) {
@@ -316,14 +339,23 @@ class DownloadCoordinator(
                         errorMessage = null,
                         statusDetail = "تم الإلغاء"
                     )
+                } catch (_: YoutubeDL.CanceledException) {
+                    dao.markEnded(
+                        id = entity.id,
+                        status = DownloadStatus.CANCELLED.name,
+                        errorMessage = null,
+                        statusDetail = "تم الإلغاء"
+                    )
                 } catch (e: Exception) {
                     if (!cancelledIds.contains(entity.id)) {
+                        val readable = formatErrorMessage(e.message)
                         dao.markEnded(
                             id = entity.id,
                             status = DownloadStatus.FAILED.name,
-                            errorMessage = simplifyError(e.message),
+                            errorMessage = readable,
                             statusDetail = "فشل التحميل"
                         )
+                        _events.tryEmit("فشل التحميل — راجع سبب الخطأ في قائمة التحميلات")
                     }
                 } finally {
                     workDir.deleteRecursively()
@@ -339,20 +371,36 @@ class DownloadCoordinator(
         activeJobs[entity.id] = job
     }
 
-    private fun simplifyError(raw: String?): String {
+    private fun formatErrorMessage(raw: String?): String {
         if (raw.isNullOrBlank()) return "حدث خطأ غير متوقع أثناء التحميل"
         val lower = raw.lowercase()
-        return when {
+        val summary = when {
+            lower.contains("libc++_shared") || lower.contains("cannot link executable") ->
+                "مشكلة في مكتبة FFmpeg، يرجى تحديث التطبيق أو اختيار جودة أقل"
             lower.contains("private video") || lower.contains("sign in") || lower.contains("login") ->
                 "هذا الفيديو خاص أو يتطلب تسجيل الدخول"
             lower.contains("unavailable") || lower.contains("not available") ->
                 "الفيديو غير متاح أو محذوف"
-            lower.contains("timed out") || lower.contains("network") || lower.contains("unable to resolve") ->
+            lower.contains("timed out") || lower.contains("network") || lower.contains("unable to resolve") || lower.contains("getaddrinfo") ->
                 "تعذر الاتصال بالإنترنت، تحقق من الشبكة"
             lower.contains("unsupported url") ->
                 "الرابط غير مدعوم أو غير صحيح"
-            else -> raw.lines().lastOrNull { it.isNotBlank() }?.take(140)
-                ?: "فشل التحميل — جرّب تحديث محرك yt-dlp من الإعدادات"
+            lower.contains("http error 403") || lower.contains("forbidden") ->
+                "تم رفض التحميل من الموقع (403) — جرّب تحديث محرك yt-dlp من الإعدادات"
+            else -> "تعذر تحميل الفيديو — جرّب تحديث محرك yt-dlp من الإعدادات"
+        }
+
+        val technicalTail = raw.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .takeLast(3)
+            .joinToString("\n")
+            .take(360)
+
+        return if (technicalTail.isNotBlank()) {
+            "$summary\n[$technicalTail]"
+        } else {
+            summary
         }
     }
 }

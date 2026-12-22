@@ -138,6 +138,12 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
         )
     }
 
+    val recentFailedDownloads = remember(historyDownloads) {
+        historyDownloads
+            .filter { it.downloadStatus == com.videosaver.app.data.model.DownloadStatus.FAILED }
+            .take(5)
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -177,6 +183,7 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
                 analyzeError = uiState.analyzeError,
                 engineReady = uiState.engineReady,
                 engineError = uiState.engineError,
+                isUpdatingEngine = uiState.isUpdatingEngine,
                 activeDownloadCount = activeDownloads.size,
                 onUrlChange = viewModel::onUrlInputChange,
                 onBatchModeChange = viewModel::onBatchModeChange,
@@ -201,7 +208,14 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
 
             1 -> QueueScreen(
                 activeDownloads = activeDownloads,
+                recentFailedDownloads = recentFailedDownloads,
                 onCancelDownload = viewModel::cancelDownload,
+                onRetryDownload = viewModel::retryDownload,
+                onClearFailed = viewModel::clearFailedHistory,
+                onUpdateEngine = {
+                    viewModel.updateYtDlpEngine()
+                    selectedTab = 3
+                },
                 onGoToHome = { selectedTab = 0 },
                 modifier = Modifier.padding(innerPadding)
             )
