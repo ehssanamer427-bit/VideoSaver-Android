@@ -6,6 +6,7 @@ plugins {
 }
 
 val generatedNdkJniLibsDir = layout.buildDirectory.dir("generated/ndkJniLibs")
+val abiSplitsEnabled = project.findProperty("enableAbiSplits") == "true"
 
 val prepareNdkLibCppShared by tasks.registering {
     description = "Copies libc++_shared.so from Android NDK into generated jniLibs to fix ffmpeg:0.18.1 dynamic linking (Issue #369)"
@@ -73,16 +74,18 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.videosaver.app"
+        applicationId = "com.videosaver.downloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        if (!abiSplitsEnabled) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            }
         }
     }
 
@@ -92,19 +95,41 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank() && file(keystorePath).isFile) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("STORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val releaseKey = signingConfigs.getByName("release")
+            signingConfig = if (releaseKey.storeFile?.isFile == true) {
+                releaseKey
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
     splits {
         abi {
-            isEnable = project.findProperty("enableAbiSplits") == "true"
+            isEnable = abiSplitsEnabled
             reset()
             include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
             isUniversalApk = true
