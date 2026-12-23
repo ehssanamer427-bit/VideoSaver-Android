@@ -64,9 +64,12 @@ jobs:
           done
 
           echo "=== Verifying bundled yt-dlp version inside APK ==="
-          unzip -p release-apks/VideoSaver-v1.3.0-arm64-v8a.apk res/raw/ytdlp > /tmp/apk_ytdlp
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -n 1)
+          YTDLP_RES_PATH=$("$AAPT2" dump resources release-apks/VideoSaver-v1.3.0-arm64-v8a.apk | grep -A2 "raw/ytdlp" | grep -oE "res/[^ )]+" | head -n 1)
+          echo "Located raw/ytdlp inside APK at: $YTDLP_RES_PATH"
+          unzip -p release-apks/VideoSaver-v1.3.0-arm64-v8a.apk "$YTDLP_RES_PATH" > /tmp/apk_ytdlp
           APK_YTDLP_VER=$(python3 /tmp/apk_ytdlp --version)
-          echo "APK res/raw/ytdlp version: $APK_YTDLP_VER"
+          echo "APK raw/ytdlp version: $APK_YTDLP_VER"
           echo "$APK_YTDLP_VER" | grep -E "^202[6-9]\."
 
           echo "=== Verifying libc++_shared.so ==="
