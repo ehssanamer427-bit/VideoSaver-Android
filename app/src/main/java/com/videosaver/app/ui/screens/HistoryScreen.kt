@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -46,6 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -274,6 +277,7 @@ private fun HistoryItemCard(
     onDelete: () -> Unit
 ) {
     val status = item.downloadStatus
+    val clipboard = LocalClipboardManager.current
     ElevatedCard(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.elevatedCardColors(
@@ -343,7 +347,7 @@ private fun HistoryItemCard(
                         } else {
                             MaterialTheme.colorScheme.error
                         },
-                        maxLines = 2,
+                        maxLines = 5,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -398,6 +402,17 @@ private fun HistoryItemCard(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("إعادة المحاولة")
+                    }
+
+                    if (!item.errorMessage.isNullOrBlank()) {
+                        IconButton(
+                            onClick = { clipboard.setText(AnnotatedString(item.errorMessage)) }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "نسخ الخطأ"
+                            )
+                        }
                     }
                 }
 

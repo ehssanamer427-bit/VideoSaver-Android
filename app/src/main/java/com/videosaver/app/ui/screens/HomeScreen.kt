@@ -465,11 +465,27 @@ private fun HeroBannerCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "محمّل الفيديوهات الشامل",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = Color.White
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "محمّل الفيديوهات الشامل",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = Color.White
+                        )
+                        Surface(
+                            color = Color.White.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = "v${com.videosaver.app.BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = "حمّل من يوتيوب وتيك توك وإنستغرام وفيسبوك وأكثر من 1000 موقع بجودة تصل إلى 4K أو MP3",
                         style = MaterialTheme.typography.bodyMedium,

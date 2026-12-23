@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.map
 private val Context.settingsDataStore by preferencesDataStore(name = "videosaver_settings")
 
 data class AppSettings(
-    val defaultQuality: QualityPreset = QualityPreset.FHD_1080,
+    val defaultQuality: QualityPreset = QualityPreset.HD_720,
     val maxConcurrentDownloads: Int = 2,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val embedThumbnail: Boolean = true,
