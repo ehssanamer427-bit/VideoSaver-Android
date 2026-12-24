@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Downloading
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -31,6 +32,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -40,6 +42,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.videosaver.app.data.model.DownloadStatus
+import com.videosaver.app.ui.screens.BrowserScreen
 import com.videosaver.app.ui.screens.HistoryScreen
 import com.videosaver.app.ui.screens.HomeScreen
 import com.videosaver.app.ui.screens.QueueScreen
@@ -122,6 +126,7 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var pendingBrowserUrl by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.toastEvents.collect { message ->
@@ -132,6 +137,7 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
     val destinations = remember {
         listOf(
             NavDestination("الرئيسية", Icons.Rounded.Download),
+            NavDestination("المتصفح", Icons.Rounded.Language),
             NavDestination("التحميلات", Icons.Rounded.Downloading),
             NavDestination("المكتبة", Icons.Rounded.Folder),
             NavDestination("الإعدادات", Icons.Rounded.Settings)
@@ -140,8 +146,15 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
 
     val recentFailedDownloads = remember(historyDownloads) {
         historyDownloads
-            .filter { it.downloadStatus == com.videosaver.app.data.model.DownloadStatus.FAILED }
+            .filter { it.downloadStatus == DownloadStatus.FAILED }
             .take(5)
+    }
+
+    fun openUrlInBrowser(url: String?) {
+        if (!url.isNullOrBlank()) {
+            pendingBrowserUrl = url
+        }
+        selectedTab = 1
     }
 
     Scaffold(
@@ -154,7 +167,7 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
                         icon = {
-                            if (index == 1 && activeDownloads.isNotEmpty()) {
+                            if (index == 2 && activeDownloads.isNotEmpty()) {
                                 BadgedBox(
                                     badge = {
                                         Badge { Text(activeDownloads.size.toString()) }
@@ -192,48 +205,77 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
                 onAnalyzeClick = viewModel::analyzeCurrentUrl,
                 onQuickDownloadClick = {
                     viewModel.startQuickDownload()
-                    selectedTab = 1
+                    selectedTab = 2
                 },
                 onDownloadPreviewClick = {
                     viewModel.startPreviewDownload()
-                    selectedTab = 1
+                    selectedTab = 2
                 },
                 onTogglePlaylistItem = viewModel::togglePlaylistEntry,
                 onSelectAllPlaylist = viewModel::selectAllPlaylistEntries,
                 onClearPreview = viewModel::clearPreview,
                 onRetryEngineInit = viewModel::initializeEngine,
-                onOpenQueueTab = { selectedTab = 1 },
+                onOpenQueueTab = { selectedTab = 2 },
+                onOpenInBrowser = { url -> openUrlInBrowser(url) },
                 modifier = Modifier.padding(innerPadding)
             )
 
-            1 -> QueueScreen(
+            1 -> BrowserScreen(
+                initialUrl = pendingBrowserUrl,
+                selectedQuality = uiState.selectedQuality,
+                onConsumeInitialUrl = { pendingBrowserUrl = null },
+                onQualitySelect = viewModel::onQualitySelected,
+                onDownloadSniffed = { sniffed, quality ->
+                    viewModel.downloadSniffedMedia(
+                        mediaUrl = sniffed.mediaUrl,
+                        title = sniffed.pageTitle,
+                        referer = sniffed.pageUrl,
+                        cookie = sniffed.cookie,
+                        quality = quality
+                    )
+                    selectedTab = 2
+                },
+                onDownloadCurrentPage = { pageUrl, pageTitle, cookie, quality ->
+                    viewModel.downloadBrowserPage(
+                        pageUrl = pageUrl,
+                        pageTitle = pageTitle,
+                        cookie = cookie,
+                        quality = quality
+                    )
+                    selectedTab = 2
+                },
+                modifier = Modifier.padding(innerPadding)
+            )
+
+            2 -> QueueScreen(
                 activeDownloads = activeDownloads,
                 recentFailedDownloads = recentFailedDownloads,
                 onCancelDownload = viewModel::cancelDownload,
                 onRetryDownload = viewModel::retryDownload,
+                onOpenInBrowser = { url -> openUrlInBrowser(url) },
                 onClearFailed = viewModel::clearFailedHistory,
                 onUpdateEngine = {
                     viewModel.updateYtDlpEngine()
-                    selectedTab = 3
+                    selectedTab = 4
                 },
                 onGoToHome = { selectedTab = 0 },
                 modifier = Modifier.padding(innerPadding)
             )
 
-            2 -> HistoryScreen(
+            3 -> HistoryScreen(
                 historyItems = historyDownloads,
                 onPlayItem = viewModel::playItem,
                 onShareItem = viewModel::shareItem,
                 onRetryItem = { item ->
                     viewModel.retryDownload(item)
-                    selectedTab = 1
+                    selectedTab = 2
                 },
                 onDeleteItem = viewModel::deleteItem,
                 onClearFailed = viewModel::clearFailedHistory,
                 modifier = Modifier.padding(innerPadding)
             )
 
-            3 -> SettingsScreen(
+            4 -> SettingsScreen(
                 settings = settings,
                 isUpdatingEngine = uiState.isUpdatingEngine,
                 engineUpdateMessage = uiState.engineUpdateMessage,

@@ -13,14 +13,25 @@ import java.net.URL
 import java.net.URLEncoder
 
 /**
- * Native Android HTTP fallback extractor (uses Android BoringSSL TLS stack)
- * for platforms like TikTok that frequently block Python urllib TLS fingerprints
- * in youtubedl-android when curl_cffi is not available.
+ * Native Android HTTP fallback extractors (using Android's BoringSSL TLS stack)
+ * for TikTok, X/Twitter, Facebook, Instagram, and generic foreign websites
+ * that block Python urllib TLS fingerprints or require HTML/embed inspection.
  */
 object DirectMediaFallback {
 
-    private const val MOBILE_UA =
+    const val MOBILE_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    data class ResolvedWebMedia(
+        val mediaUrl: String,
+        val title: String,
+        val author: String = "",
+        val durationSeconds: Long = 0L,
+        val thumbnailUrl: String? = null,
+        val isHlsOrDash: Boolean = false,
+        val isAudioOnly: Boolean = false,
+        val referer: String? = null
+    )
 
     data class TikTokResolvedMedia(
         val id: String,
@@ -71,10 +82,29 @@ object DirectMediaFallback {
                 downloadUrl = mediaUrl,
                 targetFile = targetFile,
                 referer = "https://www.tiktok.com/",
+                cookie = null,
                 isCancelled = isCancelled,
                 onProgress = onProgress
             )
             targetFile
+        }
+    }
+
+    /**
+     * Resolves X/Twitter, Facebook, Instagram, or generic foreign webpage video URLs
+     * using Android's native HTTP/TLS stack.
+     */
+    suspend fun resolveFallbackMedia(
+        url: String,
+        platform: PlatformType
+    ): Result<ResolvedWebMedia> = withContext(Dispatchers.IO) {
+        runCatching {
+            when (platform) {
+                PlatformType.TWITTER_X -> resolveTwitterX(url)
+                PlatformType.FACEBOOK -> resolveFacebook(url)
+                PlatformType.INSTAGRAM -> resolveInstagram(url)
+                else -> resolveGenericWebPage(url)
+            }
         }
     }
 
@@ -85,24 +115,45 @@ object DirectMediaFallback {
             path.endsWith(".mkv") ||
             path.endsWith(".mp3") ||
             path.endsWith(".m4a") ||
-            path.endsWith(".mov")
+            path.endsWith(".mov") ||
+            path.endsWith(".m4v") ||
+            path.endsWith(".aac")
+    }
+
+    fun isHlsOrDashUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        val path = lower.substringBefore('?').substringBefore('#')
+        return path.endsWith(".m3u8") ||
+            path.endsWith(".mpd") ||
+            lower.contains(".m3u8?") ||
+            lower.contains(".mpd?") ||
+            lower.contains("format=m3u8")
     }
 
     suspend fun downloadDirectUrl(
         url: String,
         workDir: File,
+        referer: String? = null,
+        cookie: String? = null,
+        isAudioOnly: Boolean = false,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             if (!workDir.exists()) workDir.mkdirs()
             val cleanPath = url.substringBefore('?').substringBefore('#')
-            val ext = cleanPath.substringAfterLast('.', "mp4").lowercase().take(5)
-            val targetFile = File(workDir, "direct_${System.currentTimeMillis()}.$ext")
+            val rawExt = cleanPath.substringAfterLast('.', "").lowercase()
+            val ext = when {
+                rawExt in setOf("mp4", "webm", "mkv", "mov", "m4v", "mp3", "m4a", "aac", "ogg") -> rawExt
+                isAudioOnly -> "m4a"
+                else -> "mp4"
+            }
+            val targetFile = File(workDir, "media_${System.currentTimeMillis()}.$ext")
             streamDownloadFile(
                 downloadUrl = url,
                 targetFile = targetFile,
-                referer = url,
+                referer = referer ?: url,
+                cookie = cookie,
                 isCancelled = isCancelled,
                 onProgress = onProgress
             )
@@ -110,61 +161,234 @@ object DirectMediaFallback {
         }
     }
 
+    private fun resolveTwitterX(url: String): ResolvedWebMedia {
+        val statusMatch = Regex("""(?:twitter\.com|x\.com)/([^/\s]+)/status/(\d+)""", RegexOption.IGNORE_CASE)
+            .find(url)
+            ?: Regex("""(?:twitter\.com|x\.com)/i/status/(\d+)""", RegexOption.IGNORE_CASE).find(url)
+            ?: error("لم يتم التعرف على معرف تغريدة X")
+
+        val user = if (statusMatch.groupValues.size >= 3) statusMatch.groupValues[1] else "i"
+        val statusId = statusMatch.groupValues.last()
+
+        // Try FxTwitter API first
+        runCatching {
+            val body = httpGetText("https://api.fxtwitter.com/$user/status/$statusId", accept = "application/json")
+            val tweet = JSONObject(body).optJSONObject("tweet") ?: error("No tweet")
+            val videos = tweet.optJSONObject("media")?.optJSONArray("videos")
+            if (videos != null && videos.length() > 0) {
+                val first = videos.getJSONObject(0)
+                val videoUrl = first.optString("url")
+                if (videoUrl.startsWith("http")) {
+                    return ResolvedWebMedia(
+                        mediaUrl = videoUrl,
+                        title = tweet.optString("text").trim().take(80).ifBlank { "X Video $statusId" },
+                        author = tweet.optJSONObject("author")?.optString("name").orEmpty(),
+                        durationSeconds = first.optDouble("duration", 0.0).toLong(),
+                        thumbnailUrl = first.optString("thumbnail_url").takeIf { it.isNotBlank() },
+                        referer = "https://x.com/"
+                    )
+                }
+            }
+        }
+
+        // Fallback to VxTwitter API
+        val vxBody = httpGetText("https://api.vxtwitter.com/$user/status/$statusId", accept = "application/json")
+        val vxRoot = JSONObject(vxBody)
+        val mediaArr = vxRoot.optJSONArray("media_extended")
+        if (mediaArr != null) {
+            for (i in 0 until mediaArr.length()) {
+                val item = mediaArr.optJSONObject(i) ?: continue
+                val type = item.optString("type")
+                val mUrl = item.optString("url")
+                if ((type == "video" || type == "gif") && mUrl.startsWith("http")) {
+                    return ResolvedWebMedia(
+                        mediaUrl = mUrl,
+                        title = vxRoot.optString("text").trim().take(80).ifBlank { "X Video $statusId" },
+                        author = vxRoot.optString("user_name"),
+                        durationSeconds = item.optLong("duration_millis", 0L) / 1000L,
+                        thumbnailUrl = item.optString("thumbnail_url").takeIf { it.isNotBlank() },
+                        referer = "https://x.com/"
+                    )
+                }
+            }
+        }
+        error("لم يتم العثور على فيديو في رابط X")
+    }
+
+    private fun resolveFacebook(url: String): ResolvedWebMedia {
+        val (finalUrl, html) = httpGetTextFollowingRedirects(url)
+        val patterns = listOf(
+            Regex(""""browser_native_hd_url"\s*:\s*"(https?:[^"]+)""""),
+            Regex(""""playable_url_quality_hd"\s*:\s*"(https?:[^"]+)""""),
+            Regex(""""browser_native_sd_url"\s*:\s*"(https?:[^"]+)""""),
+            Regex(""""playable_url"\s*:\s*"(https?:[^"]+)""""),
+            Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?:[^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["'](https?:[^"']+)["'][^>]+property=["']og:video(?::secure_url)?["']""", RegexOption.IGNORE_CASE)
+        )
+        for (regex in patterns) {
+            val raw = regex.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val clean = unescapeHtmlAndJsonUrl(raw)
+            if (clean.startsWith("http")) {
+                return ResolvedWebMedia(
+                    mediaUrl = clean,
+                    title = extractHtmlTitle(html).ifBlank { "فيديو فيسبوك" },
+                    thumbnailUrl = extractOgImage(html),
+                    isHlsOrDash = isHlsOrDashUrl(clean),
+                    referer = finalUrl
+                )
+            }
+        }
+        error("تعذر استخراج فيديو فيسبوك مباشرة — جرّب فتح الرابط في المتصفح المدمج")
+    }
+
+    private fun resolveInstagram(url: String): ResolvedWebMedia {
+        val codeMatch = Regex("""instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            .find(url)
+        val embedUrl = if (codeMatch != null) {
+            "https://www.instagram.com/p/${codeMatch.groupValues[1]}/embed/captioned/"
+        } else {
+            url
+        }
+
+        val (finalUrl, html) = httpGetTextFollowingRedirects(embedUrl)
+        val patterns = listOf(
+            Regex(""""video_url"\s*:\s*"(https?:[^"]+)""""),
+            Regex("""<video[^>]+src=["'](https?:[^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?:[^"']+)["']""", RegexOption.IGNORE_CASE)
+        )
+        for (regex in patterns) {
+            val raw = regex.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val clean = unescapeHtmlAndJsonUrl(raw)
+            if (clean.startsWith("http")) {
+                return ResolvedWebMedia(
+                    mediaUrl = clean,
+                    title = extractHtmlTitle(html).ifBlank { "فيديو إنستغرام" },
+                    thumbnailUrl = extractOgImage(html),
+                    isHlsOrDash = isHlsOrDashUrl(clean),
+                    referer = finalUrl
+                )
+            }
+        }
+        error("تعذر استخراج فيديو إنستغرام مباشرة — جرّب فتح الرابط في المتصفح المدمج")
+    }
+
+    private fun resolveGenericWebPage(url: String): ResolvedWebMedia {
+        if (isDirectMediaUrl(url) || isHlsOrDashUrl(url)) {
+            return ResolvedWebMedia(
+                mediaUrl = url,
+                title = url.substringAfterLast('/').substringBefore('?').ifBlank { "فيديو ويب" },
+                isHlsOrDash = isHlsOrDashUrl(url),
+                referer = url
+            )
+        }
+
+        val (finalUrl, html) = httpGetTextFollowingRedirects(url)
+        val baseUrl = URL(finalUrl)
+        val title = extractHtmlTitle(html).ifBlank { baseUrl.host ?: "فيديو ويب" }
+        val thumb = extractOgImage(html)
+
+        // 1. OpenGraph / Twitter meta tags
+        val metaPatterns = listOf(
+            Regex("""<meta[^>]+property=["']og:video:secure_url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:video:secure_url["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:video["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+name=["']twitter:player:stream["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        )
+        for (pattern in metaPatterns) {
+            val raw = pattern.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val resolved = resolveUrl(baseUrl, unescapeHtmlAndJsonUrl(raw)) ?: continue
+            if (isDirectMediaUrl(resolved) || isHlsOrDashUrl(resolved)) {
+                return ResolvedWebMedia(
+                    mediaUrl = resolved,
+                    title = title,
+                    thumbnailUrl = thumb,
+                    isHlsOrDash = isHlsOrDashUrl(resolved),
+                    referer = finalUrl
+                )
+            }
+        }
+
+        // 2. HTML5 <video src="..."> / <source src="...">
+        val tagPatterns = listOf(
+            Regex("""<source[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        )
+        for (pattern in tagPatterns) {
+            pattern.findAll(html).forEach { match ->
+                val raw = match.groupValues.getOrNull(1) ?: return@forEach
+                val resolved = resolveUrl(baseUrl, unescapeHtmlAndJsonUrl(raw)) ?: return@forEach
+                if (resolved.startsWith("http") && !resolved.endsWith(".jpg", true) && !resolved.endsWith(".png", true)) {
+                    return ResolvedWebMedia(
+                        mediaUrl = resolved,
+                        title = title,
+                        thumbnailUrl = thumb,
+                        isHlsOrDash = isHlsOrDashUrl(resolved),
+                        referer = finalUrl
+                    )
+                }
+            }
+        }
+
+        // 3. Inline script/JSON URLs for .m3u8 or .mp4
+        val scriptMediaRegex = Regex(
+            """https?:\\?/\\?/[^"'\\s<>]+?\.(?:m3u8|mp4|webm|mpd)(?:\?[^"'\\s<>]*)?""",
+            RegexOption.IGNORE_CASE
+        )
+        val candidates = scriptMediaRegex.findAll(html)
+            .map { unescapeHtmlAndJsonUrl(it.value) }
+            .filter { it.startsWith("http") }
+            .distinct()
+            .toList()
+
+        // Prefer MP4 over M3U8 if both exist directly, otherwise use M3U8
+        val chosen = candidates.firstOrNull { isDirectMediaUrl(it) }
+            ?: candidates.firstOrNull { isHlsOrDashUrl(it) }
+        if (chosen != null) {
+            return ResolvedWebMedia(
+                mediaUrl = chosen,
+                title = title,
+                thumbnailUrl = thumb,
+                isHlsOrDash = isHlsOrDashUrl(chosen),
+                referer = finalUrl
+            )
+        }
+
+        error("لم يُعثر على رابط فيديو مباشر في الصفحة — افتح الرابط في «المتصفح المدمج» لتشغيله والتقاطه تلقائياً")
+    }
+
     private fun resolveTikTokViaTikWm(url: String): TikTokResolvedMedia {
         val encoded = URLEncoder.encode(url.trim(), "UTF-8")
-        val apiUrl = "https://www.tikwm.com/api/?url=$encoded&hd=1"
-        val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 20_000
-            readTimeout = 25_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", MOBILE_UA)
-            setRequestProperty("Accept", "application/json")
+        val body = httpGetText("https://www.tikwm.com/api/?url=$encoded&hd=1", accept = "application/json")
+        val root = JSONObject(body)
+        if (root.optInt("code", -1) != 0) {
+            val msg = root.optString("msg").ifBlank { "فشل استخراج رابط تيك توك" }
+            error(msg)
         }
 
-        try {
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()
-                ?.use { it.readText() }
-                .orEmpty()
+        val data = root.optJSONObject("data")
+            ?: error("لم تُعد خدمة تيك توك بيانات للفيديو")
 
-            if (code !in 200..299 || body.isBlank()) {
-                error("تعذر الاتصال بخدمة استخراج تيك توك (HTTP $code)")
-            }
+        val id = data.optString("id").ifBlank { "tiktok_${System.currentTimeMillis()}" }
+        val title = data.optString("title")
+            .trim()
+            .ifBlank { "فيديو تيك توك $id" }
+        val author = data.optJSONObject("author")?.optString("nickname").orEmpty()
+        val duration = data.optLong("duration", 0L).coerceAtLeast(0L)
+        val cover = normalizeTikWmUrl(data.optString("cover"))
+        val hdPlay = normalizeTikWmUrl(data.optString("hdplay"))
+        val play = normalizeTikWmUrl(data.optString("play"))
+        val music = normalizeTikWmUrl(data.optString("music"))
 
-            val root = JSONObject(body)
-            if (root.optInt("code", -1) != 0) {
-                val msg = root.optString("msg").ifBlank { "فشل استخراج رابط تيك توك" }
-                error(msg)
-            }
-
-            val data = root.optJSONObject("data")
-                ?: error("لم تُعد خدمة تيك توك بيانات للفيديو")
-
-            val id = data.optString("id").ifBlank { "tiktok_${System.currentTimeMillis()}" }
-            val title = data.optString("title")
-                .trim()
-                .ifBlank { "فيديو تيك توك $id" }
-            val author = data.optJSONObject("author")?.optString("nickname").orEmpty()
-            val duration = data.optLong("duration", 0L).coerceAtLeast(0L)
-            val cover = normalizeTikWmUrl(data.optString("cover"))
-            val hdPlay = normalizeTikWmUrl(data.optString("hdplay"))
-            val play = normalizeTikWmUrl(data.optString("play"))
-            val music = normalizeTikWmUrl(data.optString("music"))
-
-            return TikTokResolvedMedia(
-                id = UrlParser.sanitizeFilename(id, 40),
-                title = title,
-                author = author,
-                durationSeconds = duration,
-                coverUrl = cover,
-                videoUrl = hdPlay ?: play,
-                audioUrl = music
-            )
-        } finally {
-            conn.disconnect()
-        }
+        return TikTokResolvedMedia(
+            id = UrlParser.sanitizeFilename(id, 40),
+            title = title,
+            author = author,
+            durationSeconds = duration,
+            coverUrl = cover,
+            videoUrl = hdPlay ?: play,
+            audioUrl = music
+        )
     }
 
     private fun normalizeTikWmUrl(raw: String?): String? {
@@ -179,10 +403,109 @@ object DirectMediaFallback {
         }
     }
 
+    private fun httpGetText(url: String, accept: String = "*/*"): String {
+        val (_, body) = httpGetTextFollowingRedirects(url, accept = accept)
+        return body
+    }
+
+    private fun httpGetTextFollowingRedirects(
+        startUrl: String,
+        accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    ): Pair<String, String> {
+        var currentUrl = startUrl
+        var redirects = 0
+        while (redirects < 6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 18_000
+                readTimeout = 22_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", MOBILE_UA)
+                setRequestProperty("Accept", accept)
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9,ar;q=0.8")
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    if (loc.isNullOrBlank()) error("إعادة توجيه فارغة")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader()?.use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(8192)
+                    var total = 0
+                    while (total < 1_500_000) {
+                        val read = reader.read(buf)
+                        if (read == -1) break
+                        sb.append(buf, 0, read)
+                        total += read
+                    }
+                    sb.toString()
+                }.orEmpty()
+                if (code !in 200..299 || text.isBlank()) {
+                    error("HTTP $code")
+                }
+                return currentUrl to text
+            } finally {
+                conn.disconnect()
+            }
+        }
+        error("عدد كبير من إعادة التوجيه")
+    }
+
+    private fun extractHtmlTitle(html: String): String {
+        val og = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+        if (!og.isNullOrBlank()) return decodeBasicEntities(og).trim()
+
+        val title = Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+        return decodeBasicEntities(title.orEmpty()).trim()
+    }
+
+    private fun extractOgImage(html: String): String? {
+        val raw = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+            ?: return null
+        return unescapeHtmlAndJsonUrl(raw).takeIf { it.startsWith("http") }
+    }
+
+    private fun unescapeHtmlAndJsonUrl(raw: String): String {
+        return raw
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u002F", "/")
+            .replace("\\u003D", "=")
+            .replace("&amp;", "&")
+            .trim()
+    }
+
+    private fun decodeBasicEntities(text: String): String {
+        return text
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+    }
+
+    private fun resolveUrl(base: URL, candidate: String): String? {
+        return try {
+            URL(base, candidate).toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun streamDownloadFile(
         downloadUrl: String,
         targetFile: File,
         referer: String?,
+        cookie: String?,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ) {
@@ -199,6 +522,9 @@ object DirectMediaFallback {
                 setRequestProperty("User-Agent", MOBILE_UA)
                 if (!referer.isNullOrBlank()) {
                     setRequestProperty("Referer", referer)
+                }
+                if (!cookie.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookie)
                 }
             }
             val status = nextConn.responseCode

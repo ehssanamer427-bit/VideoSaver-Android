@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -103,6 +104,7 @@ fun HomeScreen(
     onClearPreview: () -> Unit,
     onRetryEngineInit: () -> Unit,
     onOpenQueueTab: () -> Unit,
+    onOpenInBrowser: (String?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -367,6 +369,26 @@ fun HomeScreen(
                                 Text(if (isAnalyzing) "جاري الفحص..." else "معاينة")
                             }
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onOpenInBrowser(extractedUrls.firstOrNull()) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (extractedUrls.isNotEmpty()) {
+                                "فتح هذا الرابط في المتصفح المدمج لالتقاط الفيديو"
+                            } else {
+                                "تصفح المواقع الأجنبية والتقط الفيديو تلقائياً"
+                            }
+                        )
                     }
 
                     if (isAnalyzing) {

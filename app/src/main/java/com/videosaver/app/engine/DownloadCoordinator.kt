@@ -59,6 +59,37 @@ class DownloadCoordinator(
         }
     }
 
+    fun enqueueSniffedMedia(
+        mediaUrl: String,
+        title: String,
+        referer: String?,
+        cookie: String?,
+        quality: QualityPreset,
+        isDirectStream: Boolean
+    ) {
+        scope.launch {
+            val platform = UrlParser.detectPlatform(referer ?: mediaUrl)
+            val entity = DownloadEntity(
+                processId = UUID.randomUUID().toString(),
+                url = mediaUrl,
+                title = title.ifBlank { mediaUrl.substringAfter("://").take(64) },
+                platform = platform.name,
+                qualityPreset = quality.name,
+                qualityLabel = quality.shortBadge,
+                isAudioOnly = quality.isAudioOnly,
+                referer = referer,
+                cookie = cookie,
+                status = DownloadStatus.QUEUED.name,
+                statusDetail = "في قائمة الانتظار"
+            )
+            val id = dao.insert(entity)
+            launchDownloadTask(
+                entity = entity.copy(id = id),
+                needsMetadataFetch = !isDirectStream
+            )
+        }
+    }
+
     fun enqueueUrls(
         urls: List<String>,
         quality: QualityPreset,
@@ -252,6 +283,8 @@ class DownloadCoordinator(
                         qualityPreset = preset,
                         customFormatId = entity.customFormatId,
                         embedThumbnail = settings.embedThumbnail,
+                        referer = entity.referer,
+                        cookie = entity.cookie,
                         isCancelled = { cancelledIds.contains(entity.id) }
                     ) { progress, etaSeconds, line ->
                         if (cancelledIds.contains(entity.id)) return@downloadMedia

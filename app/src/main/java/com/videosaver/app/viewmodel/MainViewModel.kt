@@ -274,6 +274,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun downloadSniffedMedia(
+        mediaUrl: String,
+        title: String,
+        referer: String?,
+        cookie: String?,
+        quality: QualityPreset
+    ) {
+        coordinator.enqueueSniffedMedia(
+            mediaUrl = mediaUrl,
+            title = title,
+            referer = referer,
+            cookie = cookie,
+            quality = quality,
+            isDirectStream = true
+        )
+        _toastEvents.tryEmit("تمت إضافة الفيديو الملتقط إلى التحميل")
+    }
+
+    fun downloadBrowserPage(
+        pageUrl: String,
+        pageTitle: String,
+        cookie: String?,
+        quality: QualityPreset
+    ) {
+        coordinator.enqueueSniffedMedia(
+            mediaUrl = pageUrl,
+            title = pageTitle,
+            referer = pageUrl,
+            cookie = cookie,
+            quality = quality,
+            isDirectStream = false
+        )
+        _toastEvents.tryEmit("تمت إضافة رابط الصفحة إلى التحميل")
+    }
+
     fun togglePlaylistEntry(index: Int) {
         _uiState.update { state ->
             val current = state.preview ?: return@update state

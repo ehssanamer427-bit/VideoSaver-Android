@@ -26,8 +26,7 @@ class YtDlpEngine(private val application: Application) {
         private set
 
     companion object {
-        private const val CHROME_MOBILE_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val CHROME_MOBILE_UA = DirectMediaFallback.MOBILE_UA
     }
 
     suspend fun initialize(): Result<String> = withContext(Dispatchers.IO) {
@@ -74,8 +73,7 @@ class YtDlpEngine(private val application: Application) {
     /**
      * Workaround for youtubedl-android ffmpeg:0.18.1 (Issue #369):
      * librubberband.so inside FFmpeg 7.1.1 declares NEEDED libc++_shared.so,
-     * which was omitted from the upstream AAR. We bundle libc++_shared.so via Gradle
-     * into nativeLibraryDir and also mirror it into FFmpeg's LD_LIBRARY_PATH directory.
+     * which was omitted from the upstream AAR.
      */
     private fun ensureLibCppSharedInFfmpegLibDir() {
         try {
@@ -146,13 +144,12 @@ class YtDlpEngine(private val application: Application) {
     suspend fun inspectUrl(url: String): Result<VideoPreview> = withContext(Dispatchers.IO) {
         val platform = UrlParser.detectPlatform(url)
 
-        // TikTok frequently blocks Python urllib TLS fingerprints on Android; use native Android TLS API first.
         if (platform == PlatformType.TIKTOK) {
             val directPreview = DirectMediaFallback.inspectTikTok(url)
             if (directPreview.isSuccess) return@withContext directPreview
         }
 
-        runCatching {
+        val ytDlpPreview = runCatching {
             if (!isInitialized) {
                 initialize().getOrThrow()
             }
@@ -219,6 +216,28 @@ class YtDlpEngine(private val application: Application) {
                 )
             }
         }
+
+        if (ytDlpPreview.isSuccess) return@withContext ytDlpPreview
+
+        // Native Android TLS fallback for X/Twitter, Facebook, Instagram, and generic foreign websites
+        if (platform != PlatformType.YOUTUBE) {
+            val fallback = DirectMediaFallback.resolveFallbackMedia(url, platform).getOrNull()
+            if (fallback != null) {
+                return@withContext Result.success(
+                    VideoPreview(
+                        url = url,
+                        title = fallback.title,
+                        uploader = fallback.author,
+                        durationSeconds = fallback.durationSeconds,
+                        thumbnailUrl = fallback.thumbnailUrl,
+                        platform = platform,
+                        isPlaylist = false
+                    )
+                )
+            }
+        }
+
+        ytDlpPreview
     }
 
     private fun executeInspectRequest(
@@ -238,9 +257,11 @@ class YtDlpEngine(private val application: Application) {
             addOption("--playlist-end", "60")
             when (platform) {
                 PlatformType.YOUTUBE -> {
-                    addOption("--remote-components", "ejs:github")
                     if (useFallbackClients) {
-                        addOption("--extractor-args", "youtube:player_client=android_vr,tv,mweb")
+                        addOption("--remote-components", "ejs:github")
+                        addOption("--extractor-args", "youtube:player_client=tv,mweb")
+                    } else {
+                        addOption("--extractor-args", "youtube:player_client=android_vr")
                     }
                 }
                 PlatformType.TIKTOK -> {
@@ -266,12 +287,30 @@ class YtDlpEngine(private val application: Application) {
         qualityPreset: QualityPreset,
         customFormatId: String?,
         embedThumbnail: Boolean,
+        referer: String? = null,
+        cookie: String? = null,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val platform = UrlParser.detectPlatform(url)
 
-        // For TikTok: try native Android BoringSSL direct HD extractor first (bypasses Python TLS block).
+        // 1. Direct media files (including browser-sniffed MP4/WEBM/MP3 with cookies & referer)
+        if (DirectMediaFallback.isDirectMediaUrl(url) && !qualityPreset.isAudioOnly) {
+            val direct = DirectMediaFallback.downloadDirectUrl(
+                url = url,
+                workDir = workDir,
+                referer = referer,
+                cookie = cookie,
+                isAudioOnly = false,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+            if (direct.isSuccess) return@withContext direct
+            if (isCancelled()) return@withContext Result.failure(YoutubeDL.CanceledException())
+            workDir.listFiles()?.forEach { it.delete() }
+        }
+
+        // 2. TikTok native Android BoringSSL direct HD/MP3 extractor first
         if (platform == PlatformType.TIKTOK) {
             val directResult = DirectMediaFallback.downloadTikTok(
                 url = url,
@@ -286,88 +325,146 @@ class YtDlpEngine(private val application: Application) {
             onProgress(0f, -1L, "جاري المحاولة عبر محرك yt-dlp...")
         }
 
-        val ytDlpResult = runCatching {
-            if (!isInitialized) {
-                initialize().getOrThrow()
-            }
-            if (!workDir.exists()) workDir.mkdirs()
-
-            val strategies = buildDownloadStrategies(
-                platform = platform,
-                qualityPreset = qualityPreset,
-                customFormatId = customFormatId,
-                embedThumbnail = embedThumbnail
-            )
-
-            var lastError: Throwable? = null
-            for ((index, strategy) in strategies.withIndex()) {
-                if (isCancelled()) {
-                    throw YoutubeDL.CanceledException()
-                }
-
-                if (index > 0) {
-                    workDir.listFiles()?.forEach { it.delete() }
-                    onProgress(0f, -1L, "جاري المحاولة بطريقة بديلة (${strategy.name})...")
-                }
-
-                val attemptProcessId = if (index == 0) processId else "${processId}_r$index"
-                val request = YoutubeDLRequest(url).apply {
-                    addOption("--no-mtime")
-                    addOption("--no-playlist")
-                    addOption("--no-warnings")
-                    addOption("--newline")
-                    addOption("--force-ipv4")
-                    addOption("--no-check-certificates")
-                    addOption("--geo-bypass")
-                    addOption("--retries", "4")
-                    addOption("--fragment-retries", "4")
-                    addOption("--socket-timeout", "30")
-                    // Use pure ASCII ID filename in workDir to avoid Arabic/emoji path bugs in Python/FFmpeg
-                    addOption("-o", "${workDir.absolutePath}/%(id)s.%(ext)s")
-                    if (platform != PlatformType.YOUTUBE && platform != PlatformType.TIKTOK) {
-                        addOption("--user-agent", CHROME_MOBILE_UA)
-                        addOption("--add-header", "Accept-Language:en-US,en;q=0.9,ar;q=0.8")
-                    }
-                    strategy.applyOptions(this)
-                }
-
-                try {
-                    YoutubeDL.getInstance().execute(request, attemptProcessId) { progress, etaInSeconds, line ->
-                        onProgress(progress, etaInSeconds, line.orEmpty())
-                    }
-                    val file = findDownloadedFile(workDir, qualityPreset.isAudioOnly)
-                    if (file != null) {
-                        return@runCatching file
-                    }
-                    lastError = IllegalStateException("انتهى التنزيل لكن لم يتم العثور على الملف الناتج")
-                } catch (e: YoutubeDL.CanceledException) {
-                    throw e
-                } catch (e: InterruptedException) {
-                    throw e
-                } catch (e: Throwable) {
-                    if (isCancelled()) throw YoutubeDL.CanceledException()
-                    lastError = e
-                }
-            }
-
-            throw lastError ?: IllegalStateException("فشل التحميل بجميع الطرق المتاحة")
-        }
+        // 3. Primary yt-dlp + FFmpeg multi-strategy pipeline
+        val ytDlpResult = runYtDlpStrategies(
+            targetUrl = url,
+            platform = platform,
+            processId = processId,
+            workDir = workDir,
+            qualityPreset = qualityPreset,
+            customFormatId = customFormatId,
+            embedThumbnail = embedThumbnail,
+            referer = referer,
+            cookie = cookie,
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
 
         if (ytDlpResult.isSuccess) return@withContext ytDlpResult
+        if (isCancelled()) return@withContext Result.failure(YoutubeDL.CanceledException())
 
-        // Fallback for direct media file links (.mp4/.webm/.mp3) on foreign sites
-        if (!isCancelled() && DirectMediaFallback.isDirectMediaUrl(url)) {
-            workDir.listFiles()?.forEach { it.delete() }
-            val directFile = DirectMediaFallback.downloadDirectUrl(
-                url = url,
-                workDir = workDir,
-                isCancelled = isCancelled,
-                onProgress = onProgress
-            )
-            if (directFile.isSuccess) return@withContext directFile
+        // 4. Native Android TLS webpage fallback for X/Twitter, Facebook, Instagram, and generic foreign websites
+        if (platform != PlatformType.YOUTUBE) {
+            onProgress(0f, -1L, "جاري فحص الصفحة بالمحرك البديل...")
+            val resolved = DirectMediaFallback.resolveFallbackMedia(url, platform).getOrNull()
+            if (resolved != null && resolved.mediaUrl != url) {
+                workDir.listFiles()?.forEach { it.delete() }
+                if (resolved.isHlsOrDash || qualityPreset.isAudioOnly) {
+                    val hlsResult = runYtDlpStrategies(
+                        targetUrl = resolved.mediaUrl,
+                        platform = PlatformType.OTHER,
+                        processId = "${processId}_fb",
+                        workDir = workDir,
+                        qualityPreset = qualityPreset,
+                        customFormatId = null,
+                        embedThumbnail = embedThumbnail,
+                        referer = resolved.referer ?: referer ?: url,
+                        cookie = cookie,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress
+                    )
+                    if (hlsResult.isSuccess) return@withContext hlsResult
+                } else {
+                    val directFile = DirectMediaFallback.downloadDirectUrl(
+                        url = resolved.mediaUrl,
+                        workDir = workDir,
+                        referer = resolved.referer ?: referer ?: url,
+                        cookie = cookie,
+                        isAudioOnly = qualityPreset.isAudioOnly,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress
+                    )
+                    if (directFile.isSuccess) return@withContext directFile
+                }
+            }
         }
 
         ytDlpResult
+    }
+
+    private suspend fun runYtDlpStrategies(
+        targetUrl: String,
+        platform: PlatformType,
+        processId: String,
+        workDir: File,
+        qualityPreset: QualityPreset,
+        customFormatId: String?,
+        embedThumbnail: Boolean,
+        referer: String?,
+        cookie: String?,
+        isCancelled: () -> Boolean,
+        onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
+    ): Result<File> = runCatching {
+        if (!isInitialized) {
+            initialize().getOrThrow()
+        }
+        if (!workDir.exists()) workDir.mkdirs()
+
+        val strategies = buildDownloadStrategies(
+            platform = platform,
+            qualityPreset = qualityPreset,
+            customFormatId = customFormatId,
+            embedThumbnail = embedThumbnail
+        )
+
+        var lastError: Throwable? = null
+        for ((index, strategy) in strategies.withIndex()) {
+            if (isCancelled()) {
+                throw YoutubeDL.CanceledException()
+            }
+
+            if (index > 0) {
+                workDir.listFiles()?.forEach { it.delete() }
+                onProgress(0f, -1L, "جاري المحاولة بطريقة بديلة (${strategy.name})...")
+            }
+
+            val attemptProcessId = if (index == 0) processId else "${processId}_r$index"
+            val request = YoutubeDLRequest(targetUrl).apply {
+                addOption("--no-mtime")
+                addOption("--no-playlist")
+                addOption("--no-warnings")
+                addOption("--newline")
+                addOption("--force-ipv4")
+                addOption("--no-check-certificates")
+                addOption("--geo-bypass")
+                addOption("--retries", "4")
+                addOption("--fragment-retries", "4")
+                addOption("--socket-timeout", "30")
+                addOption("-o", "${workDir.absolutePath}/%(id)s.%(ext)s")
+
+                if (!referer.isNullOrBlank()) {
+                    addOption("--referer", referer)
+                }
+                if (!cookie.isNullOrBlank()) {
+                    addOption("--add-header", "Cookie:$cookie")
+                }
+                if (platform != PlatformType.YOUTUBE && platform != PlatformType.TIKTOK) {
+                    addOption("--user-agent", CHROME_MOBILE_UA)
+                    addOption("--add-header", "Accept-Language:en-US,en;q=0.9,ar;q=0.8")
+                }
+                strategy.applyOptions(this)
+            }
+
+            try {
+                YoutubeDL.getInstance().execute(request, attemptProcessId) { progress, etaInSeconds, line ->
+                    onProgress(progress, etaInSeconds, line.orEmpty())
+                }
+                val file = findDownloadedFile(workDir, qualityPreset.isAudioOnly)
+                if (file != null) {
+                    return@runCatching file
+                }
+                lastError = IllegalStateException("انتهى التنزيل لكن لم يتم العثور على الملف الناتج")
+            } catch (e: YoutubeDL.CanceledException) {
+                throw e
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: Throwable) {
+                if (isCancelled()) throw YoutubeDL.CanceledException()
+                lastError = e
+            }
+        }
+
+        throw lastError ?: IllegalStateException("فشل التحميل بجميع الطرق المتاحة")
     }
 
     private fun buildDownloadStrategies(
@@ -389,18 +486,18 @@ class YtDlpEngine(private val application: Application) {
                         addOption("--audio-quality", "0")
                         addOption("--add-metadata")
                         if (embedThumbnail) addOption("--embed-thumbnail")
-                        if (isYoutube) addOption("--remote-components", "ejs:github")
+                        if (isYoutube) addOption("--extractor-args", "youtube:player_client=android_vr")
                         if (isTikTok) addOption("--extractor-args", "tiktok:api_hostname=api22-normal-c-useast2a.tiktokv.com")
                     }
                 )
                 if (isYoutube) {
                     add(
-                        DownloadStrategy("يوتيوب VR صوت MP3") {
+                        DownloadStrategy("يوتيوب EJS صوت MP3") {
                             addOption("-f", "bestaudio/best")
                             addOption("-x")
                             addOption("--audio-format", "mp3")
                             addOption("--audio-quality", "0")
-                            addOption("--extractor-args", "youtube:player_client=android_vr")
+                            addOption("--remote-components", "ejs:github")
                         }
                     )
                 }
@@ -423,13 +520,12 @@ class YtDlpEngine(private val application: Application) {
 
         return buildList {
             if (isYoutube) {
-                // Strategy 1: Android VR client (avoids 403 PO-token / SABR issues on Android!)
+                // Strategy 1: Android VR client (fast, avoids 403 PO-token & doesn't require GitHub EJS)
                 add(
                     DownloadStrategy("يوتيوب Android VR") {
                         addOption("-f", primaryFormat)
                         addOption("--merge-output-format", "mp4")
                         addOption("--extractor-args", "youtube:player_client=android_vr")
-                        addOption("--remote-components", "ejs:github")
                     }
                 )
                 // Strategy 2: Default yt-dlp 2026 + QuickJS EJS solver
@@ -485,7 +581,7 @@ class YtDlpEngine(private val application: Application) {
 
     fun cancelProcess(processId: String): Boolean {
         var killed = false
-        for (suffix in listOf("", "_r1", "_r2", "_r3", "_r4")) {
+        for (suffix in listOf("", "_r1", "_r2", "_r3", "_r4", "_fb", "_fb_r1", "_fb_r2")) {
             try {
                 if (YoutubeDL.getInstance().destroyProcessById("$processId$suffix")) {
                     killed = true

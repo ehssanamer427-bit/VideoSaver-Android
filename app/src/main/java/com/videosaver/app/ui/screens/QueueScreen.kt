@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.ButtonDefaults
@@ -56,6 +57,7 @@ fun QueueScreen(
     recentFailedDownloads: List<DownloadEntity>,
     onCancelDownload: (DownloadEntity) -> Unit,
     onRetryDownload: (DownloadEntity) -> Unit,
+    onOpenInBrowser: (String) -> Unit,
     onClearFailed: () -> Unit,
     onUpdateEngine: () -> Unit,
     onGoToHome: () -> Unit,
@@ -119,6 +121,7 @@ fun QueueScreen(
                 FailedDownloadCard(
                     item = item,
                     onRetry = { onRetryDownload(item) },
+                    onOpenInBrowser = { onOpenInBrowser(item.referer ?: item.url) },
                     onUpdateEngine = onUpdateEngine
                 )
             }
@@ -243,6 +246,7 @@ private fun ActiveDownloadCard(
 private fun FailedDownloadCard(
     item: DownloadEntity,
     onRetry: () -> Unit,
+    onOpenInBrowser: () -> Unit,
     onUpdateEngine: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -306,11 +310,21 @@ private fun FailedDownloadCard(
                 )
             }
 
+            FilledTonalButton(
+                onClick = onOpenInBrowser,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("فتح الرابط في المتصفح المدمج لالتقاط الفيديو", fontWeight = FontWeight.SemiBold)
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilledTonalButton(
+                OutlinedButton(
                     onClick = onRetry,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp)
