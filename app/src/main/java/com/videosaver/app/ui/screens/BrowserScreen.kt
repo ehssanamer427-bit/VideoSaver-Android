@@ -54,6 +54,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -88,6 +89,7 @@ data class SniffedVideo(
     val pageTitle: String,
     val cookie: String?,
     val typeBadge: String,
+    val priority: Int = 0,
     val isAudio: Boolean = false
 )
 
@@ -107,24 +109,71 @@ private val QUICK_BOOKMARKS = listOf(
     QuickBookmark("ديلي موشن", "https://www.dailymotion.com")
 )
 
+/**
+ * Probes DOM <video>/<source>, flashvars/mediaDefinitions objects, and hooks fetch/XHR
+ * so full videos, shorties, and MSE/HLS players are captured automatically.
+ */
 private const val DOM_SNIFFER_JS = """
 (function() {
-  try {
-    var urls = [];
-    var videos = document.querySelectorAll('video, audio, source');
-    for (var i = 0; i < videos.length; i++) {
-      var el = videos[i];
-      var src = el.currentSrc || el.src || el.getAttribute('src');
-      if (src && src.indexOf('http') === 0) {
-        urls.push(src);
+  function report(u) {
+    try {
+      if (typeof u === 'string' && u.indexOf('http') === 0 && window.VideoSaverSniffer) {
+        window.VideoSaverSniffer.onMediaUrl(u);
       }
-    }
-    if (window.VideoSaverSniffer && urls.length > 0) {
-      for (var j = 0; j < urls.length; j++) {
-        window.VideoSaverSniffer.onMediaUrl(urls[j]);
+    } catch (e) {}
+  }
+  function scanDom() {
+    try {
+      var els = document.querySelectorAll('video, audio, source');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var src = el.currentSrc || el.src || el.getAttribute('src');
+        if (src) report(src);
       }
-    }
-  } catch (e) {}
+      for (var key in window) {
+        if (key && key.indexOf('flashvars') === 0) {
+          var fv = window[key];
+          if (fv && Array.isArray(fv.mediaDefinitions)) {
+            for (var j = 0; j < fv.mediaDefinitions.length; j++) {
+              var def = fv.mediaDefinitions[j];
+              if (def && def.videoUrl) report(def.videoUrl);
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  if (!window.__vsHooked) {
+    window.__vsHooked = true;
+    try {
+      var origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = function() {
+          var url = (arguments[0] && arguments[0].url) ? arguments[0].url : arguments[0];
+          if (typeof url === 'string') report(url);
+          var p = origFetch.apply(this, arguments);
+          if (typeof url === 'string' && url.indexOf('get_media') !== -1) {
+            p.then(function(resp) {
+              return resp.clone().json();
+            }).then(function(arr) {
+              if (Array.isArray(arr)) {
+                for (var k = 0; k < arr.length; k++) {
+                  if (arr[k] && arr[k].videoUrl) report(arr[k].videoUrl);
+                }
+              }
+            }).catch(function() {});
+          }
+          return p;
+        };
+      }
+      var origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        if (typeof url === 'string') report(url);
+        return origOpen.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+  scanDom();
 })();
 """
 
@@ -157,7 +206,6 @@ fun BrowserScreen(
         val candidate = classifySniffableUrl(rawUrl) ?: return
         val cookie = try {
             CookieManager.getInstance().getCookie(rawUrl)
-                ?: CookieManager.getInstance().getCookie(pageUrlSnapshot)
         } catch (_: Exception) {
             null
         }
@@ -166,12 +214,14 @@ fun BrowserScreen(
             pageUrl = pageUrlSnapshot,
             pageTitle = titleSnapshot.ifBlank { Uri.parse(pageUrlSnapshot).host ?: "فيديو ويب" },
             cookie = cookie,
-            typeBadge = candidate.first,
-            isAudio = candidate.second
+            typeBadge = candidate.badge,
+            priority = candidate.priority,
+            isAudio = candidate.isAudio
         )
         if (sniffedVideos.none { it.mediaUrl == item.mediaUrl }) {
             sniffedVideos.add(0, item)
-            if (sniffedVideos.size > 25) {
+            sniffedVideos.sortByDescending { it.priority }
+            if (sniffedVideos.size > 30) {
                 sniffedVideos.removeAt(sniffedVideos.lastIndex)
             }
         }
@@ -224,7 +274,7 @@ fun BrowserScreen(
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (!url.isNullOrBlank()) {
-                        if (Uri.parse(url).host != Uri.parse(currentUrl).host) {
+                        if (url != currentUrl) {
                             sniffedVideos.clear()
                         }
                         currentUrl = url
@@ -242,6 +292,15 @@ fun BrowserScreen(
                     canGoBack = view?.canGoBack() == true
                     canGoForward = view?.canGoForward() == true
                     view?.evaluateJavascript(DOM_SNIFFER_JS, null)
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!url.isNullOrBlank() && url != currentUrl) {
+                        currentUrl = url
+                        addressText = url
+                        view?.evaluateJavascript(DOM_SNIFFER_JS, null)
+                    }
                 }
 
                 override fun shouldInterceptRequest(
@@ -308,12 +367,23 @@ fun BrowserScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "الفيديوهات الملتقطة (${sniffedVideos.size})",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    if (sniffedVideos.isNotEmpty()) {
+                        TextButton(onClick = { sniffedVideos.clear() }) {
+                            Text("مسح القائمة")
+                        }
+                    }
+                }
                 Text(
-                    text = "الفيديوهات الملتقطة في الصفحة (${sniffedVideos.size})",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    text = "إذا لم يظهر الفيديو بعد، اضغط تشغيل (Play) داخل الصفحة وسيتم التقاطه تلقائياً.",
+                    text = "افتح الفيديو أو المقطع القصير واضغط تشغيل (Play) داخل الصفحة، ثم اختر أعلى بث (HLS M3U8 أو MP4) لتحميله.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -328,7 +398,6 @@ fun BrowserScreen(
                     }
                 }
 
-                // Option to also send current page URL directly to yt-dlp + cookies
                 FilledTonalButton(
                     onClick = {
                         val cookie = runCatching { CookieManager.getInstance().getCookie(currentUrl) }.getOrNull()
@@ -349,7 +418,7 @@ fun BrowserScreen(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
-                            text = "لم يتم التقاط بث مباشر بعد. شغّل الفيديو في الصفحة ثم اضغط هذا الزر مرة أخرى.",
+                            text = "لم يتم التقاط بث فيديو بعد. ادخل إلى صفحة الفيديو (وليس الصفحة الرئيسية للموقع) واضغط تشغيل، ثم اضغط هذا الزر مرة أخرى.",
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -360,7 +429,7 @@ fun BrowserScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(280.dp),
+                            .height(290.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(sniffedVideos, key = { it.mediaUrl }) { sniffed ->
@@ -441,7 +510,6 @@ fun BrowserScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Address bar & controls
         Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 2.dp
@@ -518,7 +586,6 @@ fun BrowserScreen(
             }
         }
 
-        // WebView + Floating Sniffer Button
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -566,12 +633,18 @@ fun BrowserScreen(
     }
 }
 
-private fun classifySniffableUrl(url: String): Pair<String, Boolean>? {
+private data class SniffCandidate(
+    val badge: String,
+    val priority: Int,
+    val isAudio: Boolean = false
+)
+
+private fun classifySniffableUrl(url: String): SniffCandidate? {
     if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
     val lower = url.lowercase(Locale.ROOT)
     val path = lower.substringBefore('?').substringBefore('#')
 
-    // Ignore static assets, tracking pixels, and tiny HLS/DASH media segments
+    // Ignore static assets, tracking pixels, hover-preview thumbnails, and HLS segment chunks
     if (path.endsWith(".ts") ||
         path.endsWith(".m4s") ||
         path.endsWith(".vtt") ||
@@ -585,25 +658,49 @@ private fun classifySniffableUrl(url: String): Pair<String, Boolean>? {
         path.endsWith(".svg") ||
         path.endsWith(".gif") ||
         path.endsWith(".woff2") ||
+        DirectMediaFallback.isPreviewOrThumbUrl(lower) ||
         lower.contains("doubleclick.net") ||
         lower.contains("googlesyndication") ||
-        lower.contains("google-analytics")
+        lower.contains("google-analytics") ||
+        lower.contains("trafficjunky") ||
+        lower.contains("exoclick")
     ) {
         return null
     }
 
+    val qualityHint = when {
+        lower.contains("2160p") || lower.contains("4k") -> " 4K"
+        lower.contains("1080p") -> " 1080p"
+        lower.contains("720p") -> " 720p"
+        lower.contains("480p") -> " 480p"
+        else -> ""
+    }
+
     return when {
-        path.endsWith(".m3u8") || lower.contains(".m3u8?") || lower.contains("format=m3u8") -> "HLS M3U8" to false
-        path.endsWith(".mpd") || lower.contains(".mpd?") -> "DASH MPD" to false
-        path.endsWith(".mp4") || lower.contains(".mp4?") -> "MP4" to false
-        path.endsWith(".webm") || lower.contains(".webm?") -> "WEBM" to false
-        path.endsWith(".mkv") || path.endsWith(".mov") || path.endsWith(".m4v") -> "VIDEO" to false
-        path.endsWith(".mp3") || lower.contains(".mp3?") -> "MP3" to true
-        path.endsWith(".m4a") || path.endsWith(".aac") || lower.contains(".m4a?") -> "صوت" to true
-        lower.contains("fbcdn.net") && lower.contains("video") -> "فيسبوك MP4" to false
-        lower.contains("cdninstagram.com") && lower.contains("video") -> "إنستغرام MP4" to false
-        lower.contains("video.twimg.com") -> "إكس MP4" to false
-        lower.contains("tiktokcdn") && (lower.contains("/video/") || lower.contains("mime_type=video")) -> "تيك توك" to false
+        (path.endsWith(".m3u8") || lower.contains(".m3u8?")) && lower.contains("master") ->
+            SniffCandidate("HLS الرئيسي$qualityHint", priority = 100)
+        path.endsWith(".m3u8") || lower.contains(".m3u8?") || lower.contains("format=m3u8") ->
+            SniffCandidate("HLS M3U8$qualityHint", priority = 90)
+        path.endsWith(".mpd") || lower.contains(".mpd?") ->
+            SniffCandidate("DASH MPD$qualityHint", priority = 85)
+        path.endsWith(".mp4") || lower.contains(".mp4?") ->
+            SniffCandidate("MP4$qualityHint", priority = 80)
+        path.endsWith(".webm") || lower.contains(".webm?") ->
+            SniffCandidate("WEBM$qualityHint", priority = 60)
+        path.endsWith(".mkv") || path.endsWith(".mov") || path.endsWith(".m4v") ->
+            SniffCandidate("VIDEO$qualityHint", priority = 70)
+        path.endsWith(".mp3") || lower.contains(".mp3?") ->
+            SniffCandidate("MP3", priority = 50, isAudio = true)
+        path.endsWith(".m4a") || path.endsWith(".aac") || lower.contains(".m4a?") ->
+            SniffCandidate("صوت", priority = 45, isAudio = true)
+        lower.contains("fbcdn.net") && lower.contains("video") ->
+            SniffCandidate("فيسبوك MP4", priority = 75)
+        lower.contains("cdninstagram.com") && lower.contains("video") ->
+            SniffCandidate("إنستغرام MP4", priority = 75)
+        lower.contains("video.twimg.com") ->
+            SniffCandidate("إكس MP4", priority = 75)
+        lower.contains("tiktokcdn") && (lower.contains("/video/") || lower.contains("mime_type=video")) ->
+            SniffCandidate("تيك توك", priority = 75)
         else -> null
     }
 }

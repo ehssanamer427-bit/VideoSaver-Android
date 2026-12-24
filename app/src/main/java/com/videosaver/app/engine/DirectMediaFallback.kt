@@ -282,10 +282,31 @@ object DirectMediaFallback {
             )
         }
 
-        val (finalUrl, html) = httpGetTextFollowingRedirects(url)
+        val normalized = if (url.contains("m.pornhub.", ignoreCase = true)) {
+            url.replace("m.pornhub.", "www.pornhub.", ignoreCase = true)
+        } else {
+            url
+        }
+        val extraCookie = if (normalized.contains("pornhub.", ignoreCase = true)) {
+            "age_verified=1; accessAgeDisclaimerPH=1; accessAgeDisclaimerUK=1; accessPH=1; platform=pc"
+        } else {
+            null
+        }
+        val (finalUrl, html) = httpGetTextFollowingRedirects(normalized, extraCookie = extraCookie)
         val baseUrl = URL(finalUrl)
         val title = extractHtmlTitle(html).ifBlank { baseUrl.host ?: "فيديو ويب" }
         val thumb = extractOgImage(html)
+
+        // 0. Check embedded mediaDefinitions JSON (used by PornHub videos/shorties & similar video portals)
+        extractFromMediaDefinitions(html, finalUrl, extraCookie)?.let { mediaUrl ->
+            return ResolvedWebMedia(
+                mediaUrl = mediaUrl,
+                title = title,
+                thumbnailUrl = thumb,
+                isHlsOrDash = isHlsOrDashUrl(mediaUrl),
+                referer = finalUrl
+            )
+        }
 
         // 1. OpenGraph / Twitter meta tags
         val metaPatterns = listOf(
@@ -298,7 +319,7 @@ object DirectMediaFallback {
         for (pattern in metaPatterns) {
             val raw = pattern.find(html)?.groupValues?.getOrNull(1) ?: continue
             val resolved = resolveUrl(baseUrl, unescapeHtmlAndJsonUrl(raw)) ?: continue
-            if (isDirectMediaUrl(resolved) || isHlsOrDashUrl(resolved)) {
+            if (!isPreviewOrThumbUrl(resolved) && (isDirectMediaUrl(resolved) || isHlsOrDashUrl(resolved))) {
                 return ResolvedWebMedia(
                     mediaUrl = resolved,
                     title = title,
@@ -318,7 +339,11 @@ object DirectMediaFallback {
             pattern.findAll(html).forEach { match ->
                 val raw = match.groupValues.getOrNull(1) ?: return@forEach
                 val resolved = resolveUrl(baseUrl, unescapeHtmlAndJsonUrl(raw)) ?: return@forEach
-                if (resolved.startsWith("http") && !resolved.endsWith(".jpg", true) && !resolved.endsWith(".png", true)) {
+                if (resolved.startsWith("http") &&
+                    !isPreviewOrThumbUrl(resolved) &&
+                    !resolved.endsWith(".jpg", true) &&
+                    !resolved.endsWith(".png", true)
+                ) {
                     return ResolvedWebMedia(
                         mediaUrl = resolved,
                         title = title,
@@ -330,19 +355,19 @@ object DirectMediaFallback {
             }
         }
 
-        // 3. Inline script/JSON URLs for .m3u8 or .mp4
+        // 3. Inline script/JSON URLs for .m3u8 or .mp4 (excluding hover preview thumbnails)
         val scriptMediaRegex = Regex(
             """https?:\\?/\\?/[^"'\\s<>]+?\.(?:m3u8|mp4|webm|mpd)(?:\?[^"'\\s<>]*)?""",
             RegexOption.IGNORE_CASE
         )
         val candidates = scriptMediaRegex.findAll(html)
             .map { unescapeHtmlAndJsonUrl(it.value) }
-            .filter { it.startsWith("http") }
+            .filter { it.startsWith("http") && !isPreviewOrThumbUrl(it) }
             .distinct()
             .toList()
 
-        // Prefer MP4 over M3U8 if both exist directly, otherwise use M3U8
-        val chosen = candidates.firstOrNull { isDirectMediaUrl(it) }
+        val chosen = candidates.firstOrNull { isHlsOrDashUrl(it) && it.contains("master", true) }
+            ?: candidates.firstOrNull { isDirectMediaUrl(it) }
             ?: candidates.firstOrNull { isHlsOrDashUrl(it) }
         if (chosen != null) {
             return ResolvedWebMedia(
@@ -354,7 +379,58 @@ object DirectMediaFallback {
             )
         }
 
-        error("لم يُعثر على رابط فيديو مباشر في الصفحة — افتح الرابط في «المتصفح المدمج» لتشغيله والتقاطه تلقائياً")
+        error("لم يُعثر على رابط فيديو مباشر في الصفحة — افتح الفيديو داخل «المتصفح المدمج» وشغّله ليُلتقط تلقائياً")
+    }
+
+    private fun extractFromMediaDefinitions(
+        html: String,
+        referer: String,
+        extraCookie: String?
+    ): String? {
+        val videoUrlMatches = Regex(""""videoUrl"\s*:\s*"(https?:[^"]+)"""")
+            .findAll(html)
+            .map { unescapeHtmlAndJsonUrl(it.groupValues[1]) }
+            .filter { it.startsWith("http") && !isPreviewOrThumbUrl(it) }
+            .distinct()
+            .toList()
+
+        // If a JSON media list endpoint like /video/get_media?... exists, fetch it for direct MP4/HLS URLs
+        val getMediaEndpoint = videoUrlMatches.firstOrNull { it.contains("get_media", ignoreCase = true) }
+        if (getMediaEndpoint != null) {
+            runCatching {
+                val (_, jsonBody) = httpGetTextFollowingRedirects(
+                    startUrl = getMediaEndpoint,
+                    accept = "application/json, */*",
+                    extraCookie = extraCookie,
+                    referer = referer
+                )
+                val nestedUrls = Regex(""""videoUrl"\s*:\s*"(https?:[^"]+)"""")
+                    .findAll(jsonBody)
+                    .map { unescapeHtmlAndJsonUrl(it.groupValues[1]) }
+                    .filter { it.startsWith("http") && !isPreviewOrThumbUrl(it) }
+                    .toList()
+                nestedUrls.firstOrNull { isDirectMediaUrl(it) }?.let { return it }
+                nestedUrls.firstOrNull { isHlsOrDashUrl(it) }?.let { return it }
+            }
+        }
+
+        return videoUrlMatches.firstOrNull { isDirectMediaUrl(it) }
+            ?: videoUrlMatches.firstOrNull { isHlsOrDashUrl(it) }
+    }
+
+    fun isPreviewOrThumbUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("/previews/") ||
+            lower.contains("preview.mp4") ||
+            lower.contains("preview.webm") ||
+            lower.contains("_preview") ||
+            lower.contains("-preview") ||
+            lower.contains("thumb") ||
+            lower.contains("sprite") ||
+            lower.contains("160x") ||
+            lower.contains("240x") ||
+            lower.contains("180p_preview") ||
+            lower.contains("webm_preview")
     }
 
     private fun resolveTikTokViaTikWm(url: String): TikTokResolvedMedia {
@@ -410,7 +486,9 @@ object DirectMediaFallback {
 
     private fun httpGetTextFollowingRedirects(
         startUrl: String,
-        accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        extraCookie: String? = null,
+        referer: String? = null
     ): Pair<String, String> {
         var currentUrl = startUrl
         var redirects = 0
@@ -423,6 +501,12 @@ object DirectMediaFallback {
                 setRequestProperty("User-Agent", MOBILE_UA)
                 setRequestProperty("Accept", accept)
                 setRequestProperty("Accept-Language", "en-US,en;q=0.9,ar;q=0.8")
+                if (!extraCookie.isNullOrBlank()) {
+                    setRequestProperty("Cookie", extraCookie)
+                }
+                if (!referer.isNullOrBlank()) {
+                    setRequestProperty("Referer", referer)
+                }
             }
             try {
                 val code = conn.responseCode

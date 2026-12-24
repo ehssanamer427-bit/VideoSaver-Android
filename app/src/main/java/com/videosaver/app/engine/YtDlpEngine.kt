@@ -26,7 +26,8 @@ class YtDlpEngine(private val application: Application) {
         private set
 
     companion object {
-        private const val CHROME_MOBILE_UA = DirectMediaFallback.MOBILE_UA
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     suspend fun initialize(): Result<String> = withContext(Dispatchers.IO) {
@@ -245,7 +246,7 @@ class YtDlpEngine(private val application: Application) {
         platform: PlatformType,
         useFallbackClients: Boolean
     ) = YoutubeDL.getInstance().execute(
-        YoutubeDLRequest(url).apply {
+        YoutubeDLRequest(normalizeSiteUrl(url)).apply {
             addOption("--dump-single-json")
             addOption("--flat-playlist")
             addOption("--no-warnings")
@@ -268,12 +269,32 @@ class YtDlpEngine(private val application: Application) {
                     addOption("--extractor-args", "tiktok:api_hostname=api22-normal-c-useast2a.tiktokv.com")
                 }
                 else -> {
-                    addOption("--user-agent", CHROME_MOBILE_UA)
-                    addOption("--add-header", "Accept-Language:en-US,en;q=0.9,ar;q=0.8")
+                    addOption("--user-agent", DESKTOP_UA)
+                    addOption("--add-header", "Accept-Language:en-US,en;q=0.9")
                 }
             }
         }
     )
+
+    private fun normalizeSiteUrl(url: String): String {
+        val trimmed = url.trim()
+        // Convert mobile m.pornhub.* -> www.pornhub.* so yt-dlp's desktop extractor works
+        if (trimmed.contains("m.pornhub.", ignoreCase = true)) {
+            return trimmed.replace("m.pornhub.", "www.pornhub.", ignoreCase = true)
+        }
+        return trimmed
+    }
+
+    private fun sharesRootDomain(urlA: String?, urlB: String?): Boolean {
+        if (urlA.isNullOrBlank() || urlB.isNullOrBlank()) return false
+        return try {
+            val hostA = java.net.URI(urlA).host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".")
+            val hostB = java.net.URI(urlB).host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".")
+            !hostA.isNullOrBlank() && hostA == hostB
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private data class DownloadStrategy(
         val name: String,
@@ -400,11 +421,14 @@ class YtDlpEngine(private val application: Application) {
         }
         if (!workDir.exists()) workDir.mkdirs()
 
+        val isHlsOrDash = DirectMediaFallback.isHlsOrDashUrl(targetUrl)
+        val normalizedUrl = normalizeSiteUrl(targetUrl)
         val strategies = buildDownloadStrategies(
             platform = platform,
             qualityPreset = qualityPreset,
             customFormatId = customFormatId,
-            embedThumbnail = embedThumbnail
+            embedThumbnail = embedThumbnail,
+            isHlsOrDash = isHlsOrDash
         )
 
         var lastError: Throwable? = null
@@ -419,7 +443,7 @@ class YtDlpEngine(private val application: Application) {
             }
 
             val attemptProcessId = if (index == 0) processId else "${processId}_r$index"
-            val request = YoutubeDLRequest(targetUrl).apply {
+            val request = YoutubeDLRequest(normalizedUrl).apply {
                 addOption("--no-mtime")
                 addOption("--no-playlist")
                 addOption("--no-warnings")
@@ -427,20 +451,26 @@ class YtDlpEngine(private val application: Application) {
                 addOption("--force-ipv4")
                 addOption("--no-check-certificates")
                 addOption("--geo-bypass")
-                addOption("--retries", "4")
-                addOption("--fragment-retries", "4")
+                addOption("--retries", "5")
+                addOption("--fragment-retries", "5")
                 addOption("--socket-timeout", "30")
                 addOption("-o", "${workDir.absolutePath}/%(id)s.%(ext)s")
 
                 if (!referer.isNullOrBlank()) {
                     addOption("--referer", referer)
                 }
-                if (!cookie.isNullOrBlank()) {
-                    addOption("--add-header", "Cookie:$cookie")
+                // Only send site cookies when target URL shares root domain (prevents CDN 400/403 on phncdn/etc.)
+                val cleanCookie = cookie?.replace("\r", "")?.replace("\n", "")?.trim()
+                if (!cleanCookie.isNullOrBlank() && (referer.isNullOrBlank() || sharesRootDomain(normalizedUrl, referer))) {
+                    addOption("--add-header", "Cookie:$cleanCookie")
                 }
-                if (platform != PlatformType.YOUTUBE && platform != PlatformType.TIKTOK) {
-                    addOption("--user-agent", CHROME_MOBILE_UA)
-                    addOption("--add-header", "Accept-Language:en-US,en;q=0.9,ar;q=0.8")
+                if (isHlsOrDash) {
+                    addOption("--concurrent-fragments", "4")
+                    addOption("--hls-use-mpegts")
+                    addOption("--user-agent", DirectMediaFallback.MOBILE_UA)
+                } else if (platform != PlatformType.YOUTUBE && platform != PlatformType.TIKTOK) {
+                    addOption("--user-agent", DESKTOP_UA)
+                    addOption("--add-header", "Accept-Language:en-US,en;q=0.9")
                 }
                 strategy.applyOptions(this)
             }
@@ -471,10 +501,29 @@ class YtDlpEngine(private val application: Application) {
         platform: PlatformType,
         qualityPreset: QualityPreset,
         customFormatId: String?,
-        embedThumbnail: Boolean
+        embedThumbnail: Boolean,
+        isHlsOrDash: Boolean = false
     ): List<DownloadStrategy> {
         val isYoutube = platform == PlatformType.YOUTUBE
         val isTikTok = platform == PlatformType.TIKTOK
+
+        if (isHlsOrDash && !qualityPreset.isAudioOnly) {
+            val maxH = qualityPreset.maxHeight
+            val hlsFormat = if (maxH != null) {
+                "best[height<=$maxH]/bestvideo[height<=$maxH]+bestaudio/best"
+            } else {
+                "best"
+            }
+            return listOf(
+                DownloadStrategy("بث HLS MP4") {
+                    addOption("-f", hlsFormat)
+                    addOption("--merge-output-format", "mp4")
+                },
+                DownloadStrategy("بث HLS مباشر") {
+                    addOption("-f", "best")
+                }
+            )
+        }
 
         if (qualityPreset.isAudioOnly) {
             return buildList {

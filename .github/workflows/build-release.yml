@@ -52,9 +52,9 @@ jobs:
       - name: Prepare named APKs and verify signatures, yt-dlp 2026, and libc++_shared.so
         run: |
           mkdir -p release-apks
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-apks/VideoSaver-v1.4.0-arm64-v8a.apk
-          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk release-apks/VideoSaver-v1.4.0-armeabi-v7a.apk
-          cp app/build/outputs/apk/release/app-universal-release.apk release-apks/VideoSaver-v1.4.0-universal.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-apks/VideoSaver-v1.5.0-arm64-v8a.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk release-apks/VideoSaver-v1.5.0-armeabi-v7a.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk release-apks/VideoSaver-v1.5.0-universal.apk
           ls -lh release-apks/
 
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -n 1)
@@ -65,43 +65,43 @@ jobs:
 
           echo "=== Verifying bundled yt-dlp version inside APK ==="
           AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -n 1)
-          YTDLP_RES_PATH=$("$AAPT2" dump resources release-apks/VideoSaver-v1.4.0-arm64-v8a.apk | grep -A2 "raw/ytdlp" | grep -oE "res/[^ )]+" | head -n 1)
+          YTDLP_RES_PATH=$("$AAPT2" dump resources release-apks/VideoSaver-v1.5.0-arm64-v8a.apk | grep -A2 "raw/ytdlp" | grep -oE "res/[^ )]+" | head -n 1)
           echo "Located raw/ytdlp inside APK at: $YTDLP_RES_PATH"
-          unzip -p release-apks/VideoSaver-v1.4.0-arm64-v8a.apk "$YTDLP_RES_PATH" > /tmp/apk_ytdlp
+          unzip -p release-apks/VideoSaver-v1.5.0-arm64-v8a.apk "$YTDLP_RES_PATH" > /tmp/apk_ytdlp
           APK_YTDLP_VER=$(python3 /tmp/apk_ytdlp --version)
           echo "APK raw/ytdlp version: $APK_YTDLP_VER"
           echo "$APK_YTDLP_VER" | grep -E "^202[6-9]\."
 
           echo "=== Verifying libc++_shared.so ==="
-          unzip -l release-apks/VideoSaver-v1.4.0-arm64-v8a.apk | grep "lib/arm64-v8a/libc++_shared.so"
-          unzip -l release-apks/VideoSaver-v1.4.0-armeabi-v7a.apk | grep "lib/armeabi-v7a/libc++_shared.so"
-          unzip -l release-apks/VideoSaver-v1.4.0-universal.apk | grep "lib/arm64-v8a/libc++_shared.so"
+          unzip -l release-apks/VideoSaver-v1.5.0-arm64-v8a.apk | grep "lib/arm64-v8a/libc++_shared.so"
+          unzip -l release-apks/VideoSaver-v1.5.0-armeabi-v7a.apk | grep "lib/armeabi-v7a/libc++_shared.so"
+          unzip -l release-apks/VideoSaver-v1.5.0-universal.apk | grep "lib/arm64-v8a/libc++_shared.so"
 
       - name: Upload APK build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VideoSaver-APKs-v1.4.0
+          name: VideoSaver-APKs-v1.5.0
           path: release-apks/*.apk
 
-      - name: Publish GitHub Release v1.4.0
+      - name: Publish GitHub Release v1.5.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.0
-          name: "محمّل الفيديوهات الشامل v1.4.0 (المتصفح المدمج لالتقاط فيديوهات كل المواقع)"
+          tag_name: v1.5.0
+          name: "محمّل الفيديوهات الشامل v1.5.0 (إصلاح مواقع البث والمقاطع القصيرة و HLS)"
           body: |
-            ## الإصدار v1.4.0 — متصفح مدمج بالتقاط تلقائي + دعم أوسع لكل المواقع
+            ## الإصدار v1.5.0 — إصلاح شامل لمواقع البث الأجنبية والمقاطع القصيرة
 
-            ### أبرز الجديد في هذا الإصدار:
-            - **المتصفح المدمج بالتقاط تلقائي للفيديوهات (تبويب «المتصفح»):** افتح أي موقع أجنبي أو موقع أفلام أو فيسبوك أو إنستغرام أو إكس داخل التطبيق، اضغط تشغيل الفيديو، وسيلتقط التطبيق بث الفيديو (`MP4` / `HLS M3U8` / `DASH` / `MP3`) مع الكوكيز والـ Referer لتحميله بضغطة واحدة (حتى المواقع المحمية بـ Cloudflare أو المشغلات الديناميكية!).
-            - **محركات بديلة أصلية لـ X/تويتر وفيسبوك وإنستغرام والمواقع الأجنبية:** عند فشل `yt-dlp` يحاول التطبيق تلقائياً استخراج الفيديو عبر بروتوكول Android الأصلي.
-            - **زر «فتح الرابط في المتصفح المدمج»** مباشرة من الصفحة الرئيسية ومن أي تحميل فاشل.
-            - يتضمن أحدث `yt-dlp 2026` مدمجاً مع `FFmpeg` + `libc++_shared.so` وتوقيع Release دائم (يتثبّت مباشرة فوق `v1.2.0` و `v1.3.0`).
+            ### ما تم إصلاحه وتحسينه:
+            - **إصلاح جذري لهوية المتصفح في `yt-dlp` (Desktop UA):** إزالة إجبار هوية الهاتف التي كانت تكسر استخراج صفحات سطح المكتب في عشرات المواقع المدعومة بـ `yt-dlp`.
+            - **دعم الفيديوهات والمقاطع القصيرة (`/shorties/`) و`mediaDefinitions` و`HLS M3U8`:** تحسين الالتقاط في المتصفح المدمج لالتقاط بث `HLS` و`MP4` الحقيقي و`fetch`/`XHR` مع تصفية مقاطع المعاينة المصغرة تلقائياً، وإصلاح إرسال الكوكيز عبر النطاقات (`CDN 403`).
+            - **دعم تحميل بث HLS متعدد الأجزاء بسرعة أعلى** (`--concurrent-fragments 4`) وتحويله تلقائياً إلى `MP4`.
+            - يتثبّت مباشرة فوق `v1.2.0` / `v1.3.0` / `v1.4.0` بنفس التوقيع الدائم.
 
             ### أي ملف APK أختار؟
-            - **`VideoSaver-v1.4.0-arm64-v8a.apk` (موصى به — ~65 MB):** لمعظم هواتف أندرويد الحديثة.
-            - **`VideoSaver-v1.4.0-armeabi-v7a.apk` (~58 MB):** للهواتف الأقدم (32-bit).
-            - **`VideoSaver-v1.4.0-universal.apk` (~205 MB):** نسخة شاملة لجميع الأجهزة.
+            - **`VideoSaver-v1.5.0-arm64-v8a.apk` (موصى به — ~65 MB):** لمعظم هواتف أندرويد الحديثة.
+            - **`VideoSaver-v1.5.0-armeabi-v7a.apk` (~58 MB):** للهواتف الأقدم (32-bit).
+            - **`VideoSaver-v1.5.0-universal.apk` (~205 MB):** نسخة شاملة لجميع الأجهزة.
           files: |
-            release-apks/VideoSaver-v1.4.0-arm64-v8a.apk
-            release-apks/VideoSaver-v1.4.0-armeabi-v7a.apk
-            release-apks/VideoSaver-v1.4.0-universal.apk
+            release-apks/VideoSaver-v1.5.0-arm64-v8a.apk
+            release-apks/VideoSaver-v1.5.0-armeabi-v7a.apk
+            release-apks/VideoSaver-v1.5.0-universal.apk
