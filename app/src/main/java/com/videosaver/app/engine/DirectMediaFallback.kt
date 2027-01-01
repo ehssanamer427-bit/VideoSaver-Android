@@ -135,6 +135,7 @@ object DirectMediaFallback {
         workDir: File,
         referer: String? = null,
         cookie: String? = null,
+        userAgent: String? = null,
         isAudioOnly: Boolean = false,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
@@ -154,6 +155,7 @@ object DirectMediaFallback {
                 targetFile = targetFile,
                 referer = referer ?: url,
                 cookie = cookie,
+                userAgent = userAgent,
                 isCancelled = isCancelled,
                 onProgress = onProgress
             )
@@ -590,12 +592,14 @@ object DirectMediaFallback {
         targetFile: File,
         referer: String?,
         cookie: String?,
+        userAgent: String? = null,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ) {
         var currentUrl = downloadUrl
         var redirects = 0
         var conn: HttpURLConnection? = null
+        val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: MOBILE_UA
 
         while (redirects < 6) {
             val nextConn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
@@ -603,7 +607,7 @@ object DirectMediaFallback {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", MOBILE_UA)
+                setRequestProperty("User-Agent", effectiveUa)
                 if (!referer.isNullOrBlank()) {
                     setRequestProperty("Referer", referer)
                 }

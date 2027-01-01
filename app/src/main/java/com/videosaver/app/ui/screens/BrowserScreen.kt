@@ -1,17 +1,13 @@
 package com.videosaver.app.ui.screens
 
 import android.annotation.SuppressLint
-import android.graphics.Bitmap
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,6 +84,7 @@ data class SniffedVideo(
     val pageUrl: String,
     val pageTitle: String,
     val cookie: String?,
+    val userAgent: String = DirectMediaFallback.MOBILE_UA,
     val typeBadge: String,
     val priority: Int = 0,
     val isAudio: Boolean = false
@@ -202,18 +199,20 @@ fun BrowserScreen(
 
     val sniffedVideos = remember { mutableStateListOf<SniffedVideo>() }
 
-    fun addCandidateMedia(rawUrl: String, pageUrlSnapshot: String, titleSnapshot: String) {
-        val candidate = classifySniffableUrl(rawUrl) ?: return
-        val cookie = try {
-            CookieManager.getInstance().getCookie(rawUrl)
-        } catch (_: Exception) {
-            null
-        }
+    fun addCapturedMedia(captured: CapturedMedia) {
+        val candidate = classifySniffableUrl(captured.url) ?: return
+        val effectiveReferer = captured.referer ?: currentUrl
+        val effectiveTitle = captured.pageTitle?.takeIf { it.isNotBlank() }
+            ?: currentTitle.takeIf { it.isNotBlank() }
+            ?: Uri.parse(effectiveReferer).host
+            ?: "فيديو ويب"
+
         val item = SniffedVideo(
-            mediaUrl = rawUrl,
-            pageUrl = pageUrlSnapshot,
-            pageTitle = titleSnapshot.ifBlank { Uri.parse(pageUrlSnapshot).host ?: "فيديو ويب" },
-            cookie = cookie,
+            mediaUrl = captured.url,
+            pageUrl = effectiveReferer,
+            pageTitle = effectiveTitle,
+            cookie = captured.cookies,
+            userAgent = captured.userAgent,
             typeBadge = candidate.badge,
             priority = candidate.priority,
             isAudio = candidate.isAudio
@@ -225,6 +224,31 @@ fun BrowserScreen(
                 sniffedVideos.removeAt(sniffedVideos.lastIndex)
             }
         }
+    }
+
+    val captureClient = remember {
+        VideoCaptureWebViewClient(
+            defaultUserAgent = DirectMediaFallback.MOBILE_UA,
+            onPageUrlChanged = { url, isNew, back, forward ->
+                if (isNew) {
+                    sniffedVideos.clear()
+                }
+                currentUrl = url
+                addressText = url
+                canGoBack = back
+                canGoForward = forward
+            },
+            onPageLoaded = { view, url, back, forward ->
+                currentUrl = url
+                addressText = url
+                canGoBack = back
+                canGoForward = forward
+                view.evaluateJavascript(DOM_SNIFFER_JS, null)
+            },
+            onMediaDetected = { captured ->
+                addCapturedMedia(captured)
+            }
+        )
     }
 
     val webView = remember {
@@ -252,7 +276,16 @@ fun BrowserScreen(
                     @JavascriptInterface
                     fun onMediaUrl(url: String) {
                         post {
-                            addCandidateMedia(url, currentUrl, currentTitle)
+                            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                            addCapturedMedia(
+                                CapturedMedia(
+                                    url = url,
+                                    referer = currentUrl,
+                                    userAgent = settings.userAgentString ?: DirectMediaFallback.MOBILE_UA,
+                                    cookies = cookie,
+                                    pageTitle = currentTitle
+                                )
+                            )
                         }
                     }
                 },
@@ -267,58 +300,12 @@ fun BrowserScreen(
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) {
                         currentTitle = title
+                        captureClient.updatePageMetadata(currentUrl, title)
                     }
                 }
             }
 
-            webViewClient = object : WebViewClient() {
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    if (!url.isNullOrBlank()) {
-                        if (url != currentUrl) {
-                            sniffedVideos.clear()
-                        }
-                        currentUrl = url
-                        addressText = url
-                    }
-                    canGoBack = view?.canGoBack() == true
-                    canGoForward = view?.canGoForward() == true
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (!url.isNullOrBlank()) {
-                        currentUrl = url
-                        addressText = url
-                    }
-                    canGoBack = view?.canGoBack() == true
-                    canGoForward = view?.canGoForward() == true
-                    view?.evaluateJavascript(DOM_SNIFFER_JS, null)
-                }
-
-                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                    super.doUpdateVisitedHistory(view, url, isReload)
-                    if (!url.isNullOrBlank() && url != currentUrl) {
-                        currentUrl = url
-                        addressText = url
-                        view?.evaluateJavascript(DOM_SNIFFER_JS, null)
-                    }
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val reqUrl = request?.url?.toString()
-                    if (!reqUrl.isNullOrBlank() && classifySniffableUrl(reqUrl) != null) {
-                        val pageSnap = currentUrl
-                        val titleSnap = currentTitle
-                        view?.post {
-                            addCandidateMedia(reqUrl, pageSnap, titleSnap)
-                        }
-                    }
-                    return super.shouldInterceptRequest(view, request)
-                }
-            }
-
+            webViewClient = captureClient
             loadUrl(currentUrl)
         }
     }

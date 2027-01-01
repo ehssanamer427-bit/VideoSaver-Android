@@ -279,6 +279,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         title: String,
         referer: String?,
         cookie: String?,
+        userAgent: String? = null,
         quality: QualityPreset
     ) {
         coordinator.enqueueSniffedMedia(
@@ -286,6 +287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             title = title,
             referer = referer,
             cookie = cookie,
+            userAgent = userAgent,
             quality = quality,
             isDirectStream = true
         )

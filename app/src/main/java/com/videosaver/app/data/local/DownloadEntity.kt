@@ -31,6 +31,7 @@ data class DownloadEntity(
     val errorMessage: String? = null,
     val referer: String? = null,
     val cookie: String? = null,
+    val userAgent: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
 ) {

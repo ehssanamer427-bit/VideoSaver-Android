@@ -64,6 +64,7 @@ class DownloadCoordinator(
         title: String,
         referer: String?,
         cookie: String?,
+        userAgent: String? = null,
         quality: QualityPreset,
         isDirectStream: Boolean
     ) {
@@ -79,6 +80,7 @@ class DownloadCoordinator(
                 isAudioOnly = quality.isAudioOnly,
                 referer = referer,
                 cookie = cookie,
+                userAgent = userAgent,
                 status = DownloadStatus.QUEUED.name,
                 statusDetail = "في قائمة الانتظار"
             )
@@ -285,6 +287,7 @@ class DownloadCoordinator(
                         embedThumbnail = settings.embedThumbnail,
                         referer = entity.referer,
                         cookie = entity.cookie,
+                        userAgent = entity.userAgent,
                         isCancelled = { cancelledIds.contains(entity.id) }
                     ) { progress, etaSeconds, line ->
                         if (cancelledIds.contains(entity.id)) return@downloadMedia

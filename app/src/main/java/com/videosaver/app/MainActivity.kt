@@ -231,6 +231,7 @@ private fun VideoSaverRootApp(viewModel: MainViewModel) {
                         title = sniffed.pageTitle,
                         referer = sniffed.pageUrl,
                         cookie = sniffed.cookie,
+                        userAgent = sniffed.userAgent,
                         quality = quality
                     )
                     selectedTab = 2

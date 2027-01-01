@@ -310,18 +310,20 @@ class YtDlpEngine(private val application: Application) {
         embedThumbnail: Boolean,
         referer: String? = null,
         cookie: String? = null,
+        userAgent: String? = null,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val platform = UrlParser.detectPlatform(url)
 
-        // 1. Direct media files (including browser-sniffed MP4/WEBM/MP3 with cookies & referer)
+        // 1. Direct media files (including browser-sniffed MP4/WEBM/MP3 with exact Referer, Cookie & User-Agent)
         if (DirectMediaFallback.isDirectMediaUrl(url) && !qualityPreset.isAudioOnly) {
             val direct = DirectMediaFallback.downloadDirectUrl(
                 url = url,
                 workDir = workDir,
                 referer = referer,
                 cookie = cookie,
+                userAgent = userAgent,
                 isAudioOnly = false,
                 isCancelled = isCancelled,
                 onProgress = onProgress
@@ -357,6 +359,7 @@ class YtDlpEngine(private val application: Application) {
             embedThumbnail = embedThumbnail,
             referer = referer,
             cookie = cookie,
+            userAgent = userAgent,
             isCancelled = isCancelled,
             onProgress = onProgress
         )
@@ -381,6 +384,7 @@ class YtDlpEngine(private val application: Application) {
                         embedThumbnail = embedThumbnail,
                         referer = resolved.referer ?: referer ?: url,
                         cookie = cookie,
+                        userAgent = userAgent,
                         isCancelled = isCancelled,
                         onProgress = onProgress
                     )
@@ -391,6 +395,7 @@ class YtDlpEngine(private val application: Application) {
                         workDir = workDir,
                         referer = resolved.referer ?: referer ?: url,
                         cookie = cookie,
+                        userAgent = userAgent,
                         isAudioOnly = qualityPreset.isAudioOnly,
                         isCancelled = isCancelled,
                         onProgress = onProgress
@@ -413,6 +418,7 @@ class YtDlpEngine(private val application: Application) {
         embedThumbnail: Boolean,
         referer: String?,
         cookie: String?,
+        userAgent: String?,
         isCancelled: () -> Boolean,
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): Result<File> = runCatching {
@@ -464,10 +470,13 @@ class YtDlpEngine(private val application: Application) {
                 if (!cleanCookie.isNullOrBlank() && (referer.isNullOrBlank() || sharesRootDomain(normalizedUrl, referer))) {
                     addOption("--add-header", "Cookie:$cleanCookie")
                 }
+                val capturedUa = userAgent?.replace("\r", "")?.replace("\n", "")?.trim()
                 if (isHlsOrDash) {
                     addOption("--concurrent-fragments", "4")
                     addOption("--hls-use-mpegts")
-                    addOption("--user-agent", DirectMediaFallback.MOBILE_UA)
+                    addOption("--user-agent", capturedUa?.takeIf { it.isNotBlank() } ?: DirectMediaFallback.MOBILE_UA)
+                } else if (!capturedUa.isNullOrBlank() && platform == PlatformType.OTHER) {
+                    addOption("--user-agent", capturedUa)
                 } else if (platform != PlatformType.YOUTUBE && platform != PlatformType.TIKTOK) {
                     addOption("--user-agent", DESKTOP_UA)
                     addOption("--add-header", "Accept-Language:en-US,en;q=0.9")
